@@ -451,9 +451,10 @@ async def _run_konvy_all_brands() -> Optional[pd.DataFrame]:
 async def _run_watsons_all_brands() -> Optional[pd.DataFrame]:
     """Ask the all-brands options, then run watsons.run_all_brands()."""
     print("\nWatsons ALL-brands mode: walks Watsons' whole brand list (~755 brands), one brand page")
-    print("after another, ~10-15 s apart (robots.txt Crawl-delay 10). Progress is saved after every")
-    print("brand, so it can be stopped and continued — a full run with details spans several days.")
-    print("robots.txt also asks for visits 04:00–08:45 UTC (11:00–15:45 Thai time).")
+    print("after another; every page (brand pages and product pages) is ~10 s apart (robots.txt")
+    print("Crawl-delay 10). Progress is saved after every brand, so it can be stopped and continued —")
+    print("a full run with details spans several days. If Watsons blocks, it pauses 15/30/60 min and")
+    print("carries on by itself. robots.txt also asks for visits 04:00–08:45 UTC (11:00–15:45 Thai time).")
 
     detail = safe_input(
         "\nCollect full product details too? (y/n) [default: y]\n"

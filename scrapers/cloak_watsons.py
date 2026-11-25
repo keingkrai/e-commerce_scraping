@@ -28,6 +28,7 @@ import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional
+from urllib.parse import unquote
 
 import pandas as pd
 from pydantic import BaseModel, Field
@@ -47,14 +48,16 @@ REQUEST_DELAY_MAX = 4.0
 CHECKPOINT_EVERY_PRODUCTS = 10
 CHECKPOINT_EVERY_PAGES    = 20
 
-# Product-detail pages used to be fetched one at a time on a single tab,
-# plus a fixed 1.5-4s "human" delay serialized after every single one —
-# with hundreds of products that delay alone adds up to tens of minutes.
-# Fetching several detail pages concurrently (separate tabs, same
-# browser context) cuts total wall-clock time by roughly this factor.
-# Lower it if Watsons starts throwing CAPTCHAs/blocks; raise it if it
-# stays stable and you want it faster.
-DETAIL_CONCURRENCY = 5
+# robots.txt asks for Crawl-delay: 10. Detail pages used to be fetched 5 tabs
+# at a time with a 0.3–1.2 s gap; Watsons' anti-bot then cut the session off
+# after 1–38 brands in every all-brands run (2026-11-17…25), and blocked
+# product pages were saved as blank rows. One tab, one page every ~10 s.
+DETAIL_CONCURRENCY = 1
+PAGE_DELAY = (10.0, 13.0)   # seconds before each product page / next listing page
+
+# A product page whose name never renders is not saved; this many in a row
+# means Watsons has stopped answering (all-brands mode then cools down).
+DETAIL_MAX_BLANK_IN_ROW = 4
 
 # Detail pages only need each image's `src` URL (read from the DOM),
 # never the actual pixels — blocking the image requests skips a lot of
@@ -135,6 +138,7 @@ class ProductDetailModel(BaseModel):
     detail_images:       str = ""   # JSON list stored as string
     category:            str = ""
     sub_category:        str = ""
+    category_path:       str = ""   # every level, e.g. "ของใช้ส่วนตัวผู้ชาย > ความสุขส่วนตัว > ถุงยางอนามัย"
     product_url:         str = ""
     keyword_searched:    str = ""
     source:              str = "Watsons"
@@ -349,6 +353,70 @@ async def _human_scroll(page, amount: int = 600):
     await page.mouse.wheel(0, amount)
     await asyncio.sleep(random.uniform(0.3, 0.8))
 
+
+class WatsonsBlocked(Exception):
+    """Watsons refused the session: an HTTP 403/429/503, a block page, or
+    several product pages in a row that never rendered."""
+
+
+BLOCK_STATUSES = {403, 429, 503}
+
+# Present once a product page has really rendered (the same elements the row is read from).
+PRODUCT_RENDERED_SELECTOR = (
+    "h1.product-name, div.product-name, h2.product-brand, .product-brand, "
+    "div.display-price span.price"
+)
+_BLOCK_TEXT = re.compile(
+    r"access denied|reference\s*#|request unsuccessful|pardon our interruption|"
+    r"are you a robot|verify you are (a )?human|too many requests|unusual traffic",
+    re.I,
+)
+
+
+def _is_block_error(exc: Exception) -> bool:
+    """page.goto() raises this when the server answers with an HTTP error page."""
+    return "ERR_HTTP_RESPONSE_CODE_FAILURE" in str(exc)
+
+
+async def _block_page_text(page) -> Optional[str]:
+    """The block-page phrase on screen (e.g. 'Access Denied'), or None."""
+    try:
+        title = await page.title()
+        text = await page.evaluate(
+            "document.body ? document.body.innerText.slice(0, 3000) : ''"
+        )
+    except Exception:
+        return None
+    m = _BLOCK_TEXT.search(f"{title}\n{text}")
+    return m.group(0) if m else None
+
+
+def _watch_http_errors(page):
+    """Record HTTP 403/429/503 answers from watsons.co.th (page + its API calls).
+    Returns (list that fills up, handler to pass to _unwatch_http_errors)."""
+    hits: List[str] = []
+
+    def _on_response(resp):
+        try:
+            if (resp.status in BLOCK_STATUSES and "watsons.co.th" in resp.url
+                    and resp.request.resource_type in ("document", "xhr", "fetch")):
+                hits.append(f"HTTP {resp.status}")
+        except Exception:
+            pass
+
+    try:
+        page.on("response", _on_response)
+    except Exception:
+        pass
+    return hits, _on_response
+
+
+def _unwatch_http_errors(page, handler) -> None:
+    try:
+        page.remove_listener("response", handler)
+    except Exception:
+        pass
+
 # ════════════════════════════════════════════════════════════════
 # Low-level: paginate a listing page and collect product links
 # ════════════════════════════════════════════════════════════════
@@ -416,6 +484,7 @@ async def _go_to_next_page(page) -> bool:
             if "disabled" in parent_class or "disabled" in btn_class or aria_disabled == "true":
                 continue
 
+            await _human_delay(*PAGE_DELAY)      # each "next" is another request (Crawl-delay 10)
             await btn.scroll_into_view_if_needed()
             await btn.click()
             if await _wait_for_page_change(page, before):
@@ -442,7 +511,7 @@ def _brand_list_url(url: str) -> str:
 
 # Set by _collect_links_from_url for brand/list pages: the "N items" figure the
 # page itself shows, so callers can tell a complete listing from a short one.
-_last_listing_info: dict = {"reported_total": None}
+_last_listing_info: dict = {"reported_total": None, "blocked": None}
 
 
 async def _reported_total(page) -> Optional[int]:
@@ -509,6 +578,7 @@ async def _collect_links_from_url(
     page,
     start_url: str,
     cookie_dismissed: bool = False,
+    raise_on_block: bool = False,
 ) -> List[dict]:
     """
     Navigate to *start_url* (search or brand page), paginate through
@@ -522,16 +592,43 @@ async def _collect_links_from_url(
     reads the *second page number shown*, not the true last page — so it
     silently capped collection early (e.g. stopping after 2 pages of 32
     tiles = 64 products) whenever a brand had more than a couple of pages.
+
+    When a page shows no tiles, `_last_listing_info["blocked"]` says whether
+    Watsons answered with a block (HTTP 403/429/503 or a block page) — None
+    means nothing on the page pointed to one. With *raise_on_block* a block
+    raises WatsonsBlocked instead of returning a short or empty list.
     """
+    _last_listing_info["reported_total"] = None
+    _last_listing_info["blocked"] = None
+    http_errors, handler = _watch_http_errors(page)
+    try:
+        return await _walk_listing_pages(
+            page, _brand_list_url(start_url), cookie_dismissed, raise_on_block, http_errors
+        )
+    finally:
+        _unwatch_http_errors(page, handler)
+
+
+async def _walk_listing_pages(
+    page, start_url: str, cookie_dismissed: bool, raise_on_block: bool, http_errors: list
+) -> List[dict]:
     collected: List[dict] = []
     MAX_PAGES = 200  # safety cap against a runaway loop
     prev_page_urls: set = set()
-
-    start_url = _brand_list_url(start_url)
     brand_list_page = "/all-brands/list/" in start_url   # scroll-loaded, not paginated
-    _last_listing_info["reported_total"] = None
 
-    await page.goto(start_url, wait_until="domcontentloaded", timeout=60_000)
+    try:
+        resp = await page.goto(start_url, wait_until="domcontentloaded", timeout=60_000)
+    except Exception as exc:
+        if _is_block_error(exc):
+            _last_listing_info["blocked"] = "HTTP error page on load"
+            if raise_on_block:
+                raise WatsonsBlocked(_last_listing_info["blocked"]) from exc
+        raise
+    if resp is not None and resp.status in BLOCK_STATUSES:
+        _last_listing_info["blocked"] = f"HTTP {resp.status}"
+        if raise_on_block:
+            raise WatsonsBlocked(_last_listing_info["blocked"])
     await page.wait_for_selector("body", timeout=15_000)
 
     if not cookie_dismissed:
@@ -559,7 +656,16 @@ async def _collect_links_from_url(
                     print(f"   ⏳ No tiles yet on page {pg} (attempt {attempt + 1}/3) — retrying…")
                     await asyncio.sleep(3)
         if not tiles_found:
-            print(f"   ⚠️  No product tiles on page {pg} after retrying — stopping.")
+            block = (http_errors[0] if http_errors else None) or await _block_page_text(page)
+            if block:
+                _last_listing_info["blocked"] = block
+                print(f"   🚫 No product tiles on page {pg} — Watsons answered with a block ({block}).")
+                if raise_on_block:
+                    raise WatsonsBlocked(block)
+            else:
+                print(f"   ⚠️  No product tiles on page {pg} after retrying — stopping.")
+                if pg == 1 and brand_list_page:
+                    _last_listing_info["reported_total"] = await _reported_total(page)
             break
 
         await asyncio.sleep(1.5)
@@ -616,15 +722,79 @@ async def _collect_links_from_url(
 # ════════════════════════════════════════════════════════════════
 # Low-level: scrape one product detail page
 # ════════════════════════════════════════════════════════════════
+_HOME_HREFS = {"/", "/th", "/th/", "/en", "/en/"}
+
+
+def _breadcrumb_categories(soup) -> List[str]:
+    """
+    Category levels from the product page's breadcrumb, without "Home" and
+    the product itself, e.g. ["ของใช้ส่วนตัวผู้ชาย", "ความสุขส่วนตัว", "ถุงยางอนามัย"].
+
+    Read from <wtc-breadcrumb> links (the old `div.breadcrumb-container
+    span[itemprop=name]` markup is gone — category was empty in every row by
+    2026-11-25); falls back to the schema.org BreadcrumbList JSON-LD in <head>,
+    which is server-rendered, in case the breadcrumb component hasn't drawn yet.
+    """
+    levels = [
+        a.get_text(strip=True)
+        for a in soup.select("wtc-breadcrumb a")
+        if (a.get("href") or "").split("?")[0] not in _HOME_HREFS
+    ]
+    levels = [t for t in levels if t]
+    if levels:
+        return levels
+
+    for script in soup.select('script[type="application/ld+json"]'):
+        if "BreadcrumbList" not in (script.string or ""):
+            continue
+        try:
+            data = json.loads(script.string)
+        except Exception:
+            continue
+        for block in data if isinstance(data, list) else [data]:
+            if not isinstance(block, dict) or block.get("@type") != "BreadcrumbList":
+                continue
+            items = sorted(block.get("itemListElement", []), key=lambda e: e.get("position", 0))
+            for e in items:
+                item = e.get("item") or {}
+                path = str(item.get("@id", "")).split("watsons.co.th", 1)[-1]
+                # category links only: skip Home and the product (which has no @id)
+                if item.get("@id") and path not in _HOME_HREFS and "/p/" not in path:
+                    name = unquote(str(item.get("name", ""))).strip()
+                    if name:
+                        levels.append(name)
+            return levels
+    return levels
 async def _scrape_product_detail(page, url: str) -> Optional[dict]:
     """
     Navigate to a single Watsons product page and extract all fields.
-    Returns a dict or None on error.
+    Returns a dict, or None on error or when the product never rendered (a
+    blank row used to be saved then — 2,669 of 9,242 all-brands rows by
+    2026-11-25). Raises WatsonsBlocked on an HTTP 403/429/503 or block page.
     """
     try:
         print("      🌐 navigating…")
-        await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+        try:
+            resp = await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+        except Exception as exc:
+            if _is_block_error(exc):
+                raise WatsonsBlocked("HTTP error page on a product page") from exc
+            raise
+        if resp is not None and resp.status in BLOCK_STATUSES:
+            raise WatsonsBlocked(f"HTTP {resp.status} on a product page")
         await page.wait_for_selector("body", timeout=15_000)
+        try:
+            await page.wait_for_selector(PRODUCT_RENDERED_SELECTOR, timeout=25_000)
+        except Exception:
+            block = await _block_page_text(page)
+            if block:
+                raise WatsonsBlocked(f"{block} on a product page")
+            print("      ⚠️  Product never rendered (no name/brand/price) — not saving a blank row.")
+            return None
+        try:   # the price can arrive a moment after the name
+            await page.wait_for_selector("div.display-price span.price", timeout=5_000)
+        except Exception:
+            pass
         await asyncio.sleep(1)
         print("      📄 page loaded, extracting fields…")
 
@@ -673,10 +843,10 @@ async def _scrape_product_detail(page, url: str) -> Optional[dict]:
         from bs4 import BeautifulSoup
         soup = BeautifulSoup(await page.content(), "lxml")
 
-        # Breadcrumbs
-        crumbs   = soup.select("div.breadcrumb-container span[itemprop='name']")
-        category     = crumbs[1].text.strip() if len(crumbs) > 1 else ""
-        sub_category = crumbs[2].text.strip() if len(crumbs) > 2 else ""
+        # Breadcrumbs: Home / category / sub-category / … / product
+        crumbs       = _breadcrumb_categories(soup)
+        category     = crumbs[0] if len(crumbs) > 0 else ""
+        sub_category = crumbs[1] if len(crumbs) > 1 else ""
 
         # Main product image — try multiple XPaths
         product_img_url = ""
@@ -752,6 +922,10 @@ async def _scrape_product_detail(page, url: str) -> Optional[dict]:
             if img.get("src") and img.get("src").startswith("http")
         ]
 
+        if not (brand_el or product_name_el or price_el or code_el):
+            print("      ⚠️  Product page came back empty — not saving a blank row.")
+            return None
+
         # Clean up duplicated ingredient text inside product_content_text
         if product_content_text and ingredients:
             product_content_text = product_content_text.replace(ingredients, "").strip()
@@ -778,12 +952,15 @@ async def _scrape_product_detail(page, url: str) -> Optional[dict]:
             "detail_images":       json.dumps(detail_images, ensure_ascii=False),
             "category":            category,
             "sub_category":        sub_category,
+            "category_path":       " > ".join(crumbs),
             "product_url":         url,
             "tab_clicked":         tab_clicked,
             "source":              "Watsons",
             "collected_at":        datetime.now(TZ_THAI).strftime("%Y-%m-%d %H:%M:%S"),
         }
 
+    except WatsonsBlocked:
+        raise
     except Exception as e:
         print(f"   ❌ Error scraping detail {url}: {e}")
         return None
@@ -829,23 +1006,27 @@ def _brand_from_repeated_prefix(name: str) -> str:
 
 async def _scrape_one_detail(context, item: dict, sem: asyncio.Semaphore) -> tuple:
     """
-    Returns (url, row_or_None). The url is returned alongside the row
-    (rather than looked up via a dict keyed by the Task object) because
-    asyncio.as_completed() yields its own internal wrapper objects, not
-    the original Task instances — a dict keyed by Task identity never
-    matches what as_completed() actually hands back.
+    Returns (url, row_or_None, block_reason_or_None). The url is returned
+    alongside the row (rather than looked up via a dict keyed by the Task
+    object) because asyncio.as_completed() yields its own internal wrapper
+    objects, not the original Task instances — a dict keyed by Task identity
+    never matches what as_completed() actually hands back.
     """
     url = item["product_url"]
+    block = None
     async with sem:
+        await _human_delay(*PAGE_DELAY)
         page = await _new_detail_page(context)
         try:
-            await _human_delay(0.3, 1.2)
             row = await asyncio.wait_for(
                 _scrape_product_detail(page, url), timeout=PRODUCT_DETAIL_TIMEOUT
             )
         except asyncio.TimeoutError:
             print(f"      ⏱️  Timed out after {PRODUCT_DETAIL_TIMEOUT}s — skipping: {url}")
             row = None
+        except WatsonsBlocked as exc:
+            print(f"      🚫 Blocked: {exc} — {url}")
+            row, block = None, str(exc)
         finally:
             await page.close()
 
@@ -853,7 +1034,7 @@ async def _scrape_one_detail(context, item: dict, sem: asyncio.Semaphore) -> tup
         row["product_name"] = item.get("product_name", "")
     if row and not row.get("brand"):
         row["brand"] = _brand_from_repeated_prefix(row.get("product_name", ""))
-    return url, row
+    return url, row, block
 
 
 async def _scrape_details_concurrent(
@@ -865,12 +1046,16 @@ async def _scrape_details_concurrent(
     dedupe_cols: List[str],
     label: str = "",
     label_key: str = "keyword_searched",
+    stop_on_block: bool = False,
 ) -> None:
     """
     Fetch detail pages for *items* using up to DETAIL_CONCURRENCY tabs
-    at once (instead of one page, one at a time), appending finished
-    rows into *all_rows*/*seen_urls* in place with the usual periodic
-    checkpoint saves.
+    at once, appending finished rows into *all_rows*/*seen_urls* in place
+    with the usual periodic checkpoint saves.
+
+    With *stop_on_block*, a block answer (HTTP 403/429/503, block page) or
+    DETAIL_MAX_BLANK_IN_ROW product pages in a row that never rendered stop
+    the fetch and raise WatsonsBlocked (the caller cools down and retries).
     """
     todo = [it for it in items if it["product_url"] not in seen_urls]
     skipped = len(items) - len(todo)
@@ -879,24 +1064,41 @@ async def _scrape_details_concurrent(
     if not todo:
         return
 
-    print(f"   🚀 Fetching {len(todo)} product page(s) — {DETAIL_CONCURRENCY} tab(s) in parallel…")
+    print(f"   🚀 Fetching {len(todo)} product page(s) — {DETAIL_CONCURRENCY} tab(s), "
+          f"~{PAGE_DELAY[0]:.0f} s apart…")
     sem = asyncio.Semaphore(DETAIL_CONCURRENCY)
     tasks = [asyncio.create_task(_scrape_one_detail(context, it, sem)) for it in todo]
 
     done = 0
-    for coro in asyncio.as_completed(tasks):
-        url, row = await coro
-        done += 1
-        if row:
-            if label:
-                row[label_key] = label
-            all_rows.append(row)
-            seen_urls.add(url)
+    blank_in_row = 0
+    try:
+        for coro in asyncio.as_completed(tasks):
+            url, row, block = await coro
+            done += 1
+            if row:
+                blank_in_row = 0
+                if label:
+                    row[label_key] = label
+                all_rows.append(row)
+                seen_urls.add(url)
 
-            if len(all_rows) % CHECKPOINT_EVERY_PRODUCTS == 0:
-                _save_checkpoint(all_rows, data_prefix, dedupe_cols, "auto")
+                if len(all_rows) % CHECKPOINT_EVERY_PRODUCTS == 0:
+                    _save_checkpoint(all_rows, data_prefix, dedupe_cols, "auto")
+                print(f"   ✅ [{done}/{len(todo)}] → {url}")
+            else:
+                blank_in_row += 1
+                print(f"   ❌ [{done}/{len(todo)}] not collected → {url}")
 
-        print(f"   ✅ [{done}/{len(todo)}] → {url}")
+            if stop_on_block and (block or blank_in_row >= DETAIL_MAX_BLANK_IN_ROW):
+                raise WatsonsBlocked(
+                    block or f"{blank_in_row} product pages in a row never rendered"
+                )
+    finally:
+        pending = [t for t in tasks if not t.done()]
+        for t in pending:
+            t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
 # ════════════════════════════════════════════════════════════════
 # Public API
@@ -1013,7 +1215,10 @@ BRAND_LIST_MAX_AGE_DAYS = 7
 BRAND_LIST_MIN_BRANDS   = 100                          # fewer than this = page changed / not loaded
 
 ALL_BRANDS_DELAY          = (10.0, 15.0)   # seconds between brands (robots Crawl-delay: 10)
-ALL_BRANDS_MAX_STALLS     = 5              # this many failed/empty brands in a row = stop (blocked?)
+ALL_BRANDS_MAX_STALLS     = 5              # this many brands in a row failing with other errors = stop
+# On a block: pause this many minutes (1st, 2nd, 3rd block in a row), restart the
+# browser and retry the same brand; a 4th block in a row stops the run.
+ALL_BRANDS_COOLDOWN_MIN   = (15, 30, 60)
 VISIT_WINDOW_UTC          = (4 * 60, 8 * 60 + 45)   # minutes after 00:00 UTC
 
 
@@ -1132,6 +1337,27 @@ async def fetch_brand_list(refresh: bool = False) -> Dict[str, str]:
     return brand_map
 
 
+def _filled(v) -> bool:
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return False
+    return str(v).strip() not in ("", "nan")
+
+
+def _is_blank_detail_row(r: dict) -> bool:
+    """A product row saved from a page that never rendered: no price and no product code."""
+    return not _filled(r.get("sale_price_thb")) and not _filled(r.get("product_code"))
+
+
+async def _listing_has_tiles(page, url: str) -> bool:
+    """One quick look: does this brand's list page show product tiles right now?"""
+    try:
+        await page.goto(_brand_list_url(url), wait_until="domcontentloaded", timeout=60_000)
+        await page.wait_for_selector("//e2-product-tile", timeout=30_000)
+        return True
+    except Exception:
+        return False
+
+
 def _filter_brands(brand_map: Dict[str, str], only: List[str]) -> Dict[str, str]:
     """
     Keep the brands matching *only* (case-insensitive). A term that equals a
@@ -1195,16 +1421,27 @@ async def run_all_brands(
         Re-read the brand list even if a cached copy is under a week old.
 
     A brand is only marked finished when all of its products were collected,
-    so a brand that timed out or loaded empty is retried on the next run. The
-    run stops early after ALL_BRANDS_MAX_STALLS failed/empty brands in a row
-    (usually a block or CAPTCHA — solve it in the browser, then resume).
+    so a brand that timed out or loaded empty is retried on the next run.
+
+    Blocks: when Watsons answers with a block (HTTP 403/429/503, a block page,
+    or product pages that stop rendering) the run pauses ALL_BRANDS_COOLDOWN_MIN
+    minutes, restarts the browser and retries the same brand; after the last
+    pause it stops (run again with resume later). A brand that shows no
+    products is only taken as empty when a brand known to have products still
+    loads right after it — a block and an empty brand look the same otherwise
+    (all 31 "empty" brands of 2026-11-17…25 later had products).
+
+    On resume (detail mode), product rows saved blank by the older code (no
+    price, no product code: the page never rendered) are dropped and their
+    brands are queued again after the brands not run yet.
 
     Returns
     -------
     pd.DataFrame — one row per product with `keyword_searched` = brand name.
     A per-brand summary CSV is written next to the final file.
     """
-    brand_map = await fetch_brand_list(refresh=refresh_list)
+    full_map = await fetch_brand_list(refresh=refresh_list)
+    brand_map = full_map
     if only:
         brand_map = _filter_brands(brand_map, only)
         if not brand_map:
@@ -1214,17 +1451,39 @@ async def run_all_brands(
     prefix = _all_brands_prefix(detail)
     all_rows: List[dict] = []
     done: dict = {}
-    empty_seen: dict = {}
+    empty_seen: dict = {}            # kept in the state file for older runs; no longer decides anything
+    repair: Dict[str, int] = {}      # brand → blank rows dropped (queued again)
     if resume:
         done, empty_seen = _load_all_brands_state(detail)
         if done:
             all_rows = _load_backup(prefix, DETAIL_DEDUPE_COLS)
+        if detail and all_rows:
+            blank = [r for r in all_rows if _is_blank_detail_row(r)]
+            if blank:
+                all_rows = [r for r in all_rows if not _is_blank_detail_row(r)]
+                for r in blank:
+                    b = str(r.get("keyword_searched", ""))
+                    repair[b] = repair.get(b, 0) + 1
+                for b in repair:
+                    done.pop(b, None)
+                print(f"🔧 {len(blank):,} saved product row(s) in {len(repair)} brand(s) were blank "
+                      "(page never rendered — blocked). Dropped; those brands are queued again "
+                      "after the ones not run yet.")
     seen_urls = {r["product_url"] for r in all_rows}
 
-    todo = [(n, u) for n, u in brand_map.items() if n not in done]
+    todo = [(n, u) for n, u in brand_map.items() if n not in done and n not in repair]
+    todo += [(n, u) for n, u in brand_map.items() if n not in done and n in repair]
     already = len(brand_map) - len(todo)
     if max_brands:
         todo = todo[:max_brands]
+
+    # A brand already collected with the most products: loaded when another brand shows
+    # nothing, to tell "this brand is empty" from "Watsons is blocking us".
+    probe_url, best = None, 0
+    for n, v in done.items():
+        got = int(v.get("products") or 0)
+        if got > best and n in full_map:
+            probe_url, best = full_map[n], got
 
     mode = "full detail" if detail else "listing only"
     print(f"\n🏷️  Watsons — ALL brands ({mode}): {len(brand_map)} brand(s) in scope, "
@@ -1234,98 +1493,143 @@ async def run_all_brands(
     else:
         _warn_outside_visit_window()
 
-    context = None
+    context = page = None
     outcome: Dict[str, str] = {}
-    stalled = 0                      # consecutive failed / unconfirmed-empty brands this run
-    pending_empty: List[str] = []    # empty brands waiting for a later brand to prove the site works
-    if todo:
-        context, page = await _create_browser_context(block_images=False)
+    stalled = 0          # brands in a row that failed with other errors (timeouts …)
+    cooldowns = 0        # block pauses in a row with no brand getting through in between
+    rechecked: set = set()   # empty brands already given a second look after a good probe
     cookie_dismissed = False
 
+    def _now() -> str:
+        return datetime.now(TZ_THAI).strftime("%Y-%m-%d %H:%M:%S")
+
     try:
-        if context is not None:
-            async with context:
-                for i, (name, url) in enumerate(todo, 1):
-                    print(f"\n{'─' * 60}\n[{i}/{len(todo)}] 🏷️  {name}  →  {url}")
-                    try:
-                        links = await _collect_links_from_url(page, url, cookie_dismissed)
-                        cookie_dismissed = True
-                        reported = _last_listing_info["reported_total"]   # the page's own "N items"
+        if todo:
+            context, page = await _create_browser_context(block_images=False)
+        i = 0
+        while i < len(todo):
+            name, url = todo[i]
+            print(f"\n{'─' * 60}\n[{i + 1}/{len(todo)}] 🏷️  {name}  →  {url}"
+                  + (f"   (re-fetching {repair[name]} blank row(s))" if name in repair else ""))
+            block = None
+            look_again = False
+            try:
+                links = await _collect_links_from_url(page, url, cookie_dismissed, raise_on_block=True)
+                cookie_dismissed = True
+                reported = _last_listing_info["reported_total"]   # the page's own "N items"
 
-                        if not links:
-                            # A genuinely empty brand and a block look the same. It is
-                            # confirmed empty when a later brand in this run loads fine,
-                            # or when it comes up empty again in a separate run.
-                            empty_seen[name] = empty_seen.get(name, 0) + 1
-                            print("   ⚠️  No products listed for this brand.")
-                            if empty_seen[name] >= 2:
-                                outcome[name] = "empty"
-                                done[name] = {"products": 0,
-                                              "at": datetime.now(TZ_THAI).strftime("%Y-%m-%d %H:%M:%S")}
-                                print("      (empty in two separate runs — treating as an empty brand)")
-                            else:
-                                outcome[name] = "empty (unconfirmed)"
-                                pending_empty.append(name)
-                                stalled += 1
+                if not links:
+                    print("   ⚠️  No products listed for this brand.")
+                    if reported == 0:
+                        outcome[name] = "empty"
+                        done[name] = {"products": 0, "reported": 0, "at": _now()}
+                        print("      (the page itself says 0 items — empty brand)")
+                    elif probe_url and _brand_list_url(probe_url) != _brand_list_url(url):
+                        print("   🔎 Checking a brand known to have products, to tell empty from blocked…")
+                        await _human_delay(*PAGE_DELAY)
+                        if not await _listing_has_tiles(page, probe_url):
+                            block = "a brand known to have products shows none either"
+                        elif name not in rechecked:
+                            rechecked.add(name)
+                            look_again = True
+                            print("   ↻ Watsons is answering — looking at this brand once more…")
                         else:
-                            if detail:
-                                await _scrape_details_concurrent(
-                                    context, links, seen_urls, all_rows, prefix,
-                                    DETAIL_DEDUPE_COLS, label=name, label_key="keyword_searched",
-                                )
-                            else:
-                                now = datetime.now(TZ_THAI).strftime("%Y-%m-%d %H:%M:%S")
-                                for it in links:
-                                    if it["product_url"] in seen_urls:
-                                        continue
-                                    seen_urls.add(it["product_url"])
-                                    all_rows.append({
-                                        "brand":            name,
-                                        "product_name":     it["product_name"],
-                                        "product_url":      it["product_url"],
-                                        "brand_url":        url,
-                                        "keyword_searched": name,
-                                        "source":           "Watsons",
-                                        "collected_at":     now,
-                                    })
-
-                            missing = sum(1 for it in links if it["product_url"] not in seen_urls)
-                            if missing:
-                                outcome[name] = f"partial ({missing} of {len(links)} not collected)"
-                                print(f"   ⚠️  {missing}/{len(links)} product page(s) failed — "
-                                      "this brand will be retried on the next run.")
-                            else:
-                                outcome[name] = "done"
-                                done[name] = {
-                                    "products": len(links),
-                                    "reported": reported,
-                                    "at": datetime.now(TZ_THAI).strftime("%Y-%m-%d %H:%M:%S"),
-                                }
-                                # a brand that worked proves the site isn't blocking, so the
-                                # brands that came up empty just before it really are empty
-                                for empty_name in pending_empty:
-                                    outcome[empty_name] = "empty"
-                                    done[empty_name] = {"products": 0, "at": done[name]["at"]}
-                                pending_empty.clear()
-                                stalled = 0
-
-                    except Exception as exc:
-                        outcome[name] = f"failed: {exc}"
+                            outcome[name] = "empty"
+                            done[name] = {"products": 0, "at": _now()}
+                            cooldowns = 0
+                            print("      (empty twice while another brand loads fine — empty brand)")
+                    else:
+                        outcome[name] = "empty (unconfirmed)"   # nothing to compare with yet
                         stalled += 1
-                        print(f"   ❌ Error on brand '{name}': {exc}")
+                else:
+                    if detail:
+                        await _scrape_details_concurrent(
+                            context, links, seen_urls, all_rows, prefix,
+                            DETAIL_DEDUPE_COLS, label=name, label_key="keyword_searched",
+                            stop_on_block=True,
+                        )
+                    else:
+                        now = _now()
+                        for it in links:
+                            if it["product_url"] in seen_urls:
+                                continue
+                            seen_urls.add(it["product_url"])
+                            all_rows.append({
+                                "brand":            name,
+                                "product_name":     it["product_name"],
+                                "product_url":      it["product_url"],
+                                "brand_url":        url,
+                                "keyword_searched": name,
+                                "source":           "Watsons",
+                                "collected_at":     now,
+                            })
 
-                    _save_all_brands_state(detail, done, empty_seen)
-                    _save_checkpoint(all_rows, prefix, DETAIL_DEDUPE_COLS, f"brand {i}/{len(todo)}")
+                    cooldowns = 0
+                    missing = sum(1 for it in links if it["product_url"] not in seen_urls)
+                    if missing:
+                        outcome[name] = f"partial ({missing} of {len(links)} not collected)"
+                        print(f"   ⚠️  {missing}/{len(links)} product page(s) failed — "
+                              "this brand will be retried on the next run.")
+                    else:
+                        outcome[name] = "done"
+                        done[name] = {"products": len(links), "reported": reported, "at": _now()}
+                        stalled = 0
+                        probe_url = probe_url or url
 
-                    if stalled >= ALL_BRANDS_MAX_STALLS:
-                        print(f"\n🛑 {stalled} brands in a row failed or came up empty — "
-                              "probably blocked / CAPTCHA. Stopping; solve it in the browser, "
-                              "then run again with resume.")
-                        break
+            except WatsonsBlocked as exc:
+                block = str(exc)
+            except Exception as exc:
+                if _is_block_error(exc):
+                    block = "HTTP error page"
+                else:
+                    outcome[name] = f"failed: {exc}"
+                    stalled += 1
+                    print(f"   ❌ Error on brand '{name}': {exc}")
 
-                    if i < len(todo):
-                        await _human_delay(*ALL_BRANDS_DELAY)
+            _save_all_brands_state(detail, done, empty_seen)
+            _save_checkpoint(all_rows, prefix, DETAIL_DEDUPE_COLS, f"brand {i + 1}/{len(todo)}")
+
+            if block:
+                outcome[name] = f"blocked: {block}"
+                if cooldowns >= len(ALL_BRANDS_COOLDOWN_MIN):
+                    print(f"\n🛑 Watsons is still blocking ({block}) after {cooldowns} pause(s). "
+                          "Stopping — run again with resume later (11:00–15:45 Thai time is the "
+                          "window robots.txt asks for).")
+                    break
+                mins = ALL_BRANDS_COOLDOWN_MIN[cooldowns]
+                cooldowns += 1
+                until = datetime.now(TZ_THAI) + timedelta(minutes=mins)
+                print(f"\n🧊 Watsons is blocking ({block}). Pausing {mins} min (until {until:%H:%M}), "
+                      f"then restarting the browser and retrying '{name}' "
+                      f"— pause {cooldowns}/{len(ALL_BRANDS_COOLDOWN_MIN)}.")
+                try:
+                    await context.close()
+                except Exception:
+                    pass
+                context = None
+                await asyncio.sleep(mins * 60)
+                context, page = await _create_browser_context(block_images=False)
+                cookie_dismissed = False
+                continue                     # same brand again
+
+            if look_again:
+                await _human_delay(*PAGE_DELAY)
+                continue                     # same brand again
+
+            if stalled >= ALL_BRANDS_MAX_STALLS:
+                print(f"\n🛑 {stalled} brands in a row failed — stopping; "
+                      "run again with resume to continue.")
+                break
+
+            i += 1
+            if i < len(todo):
+                await _human_delay(*ALL_BRANDS_DELAY)
     finally:
+        if context is not None:
+            try:
+                await context.close()
+            except Exception:
+                pass
         _save_all_brands_state(detail, done, empty_seen)
 
     _save_checkpoint(all_rows, prefix, DETAIL_DEDUPE_COLS, "final")
