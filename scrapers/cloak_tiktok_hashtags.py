@@ -505,7 +505,7 @@ if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser(description="TikTok trending hashtags (Creative Center / TikTok One)")
     ap.add_argument("--country", default=DEFAULT_COUNTRY)
-    ap.add_argument("--periods", default=str(DEFAULT_PERIOD), help="comma separated: 7,30,90 — or all")
+    ap.add_argument("--periods", default="all", help="comma separated: 7,30,90 — or all (default)")
     ap.add_argument("--industries", default="", help='comma separated ids or names, e.g. "Beauty & Personal Care"')
     ap.add_argument("--max", type=int, default=0, help="max hashtags per list (0 = all)")
     args = ap.parse_args()

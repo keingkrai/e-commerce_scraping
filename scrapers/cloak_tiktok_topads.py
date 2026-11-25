@@ -696,7 +696,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="TikTok Creative Center Top Ads scraper")
     ap.add_argument("--login", action="store_true", help="open the browser to log in and save the session")
     ap.add_argument("--country", default=DEFAULT_COUNTRY)
-    ap.add_argument("--periods", default=str(DEFAULT_PERIOD), help="comma separated: 7,30,180 — or all")
+    ap.add_argument("--periods", default="all", help="comma separated: 7,30,180 — or all (default)")
     ap.add_argument("--industries", default="", help='comma separated ids or names, e.g. "Beauty & Personal Care"')
     ap.add_argument("--order", default=DEFAULT_ORDER, choices=list(SORT_OPTIONS))
     ap.add_argument("--max", type=int, default=0, help="max ads per list (0 = all)")

@@ -32,10 +32,21 @@ Supported platforms  (from the JSON memory file):
                                   (run action 0 once first to set a UK delivery postcode;
                                   reviews = only those shown on the product page;
                                   a whole category's top products via action 6)
+  • MULTY Beauty → MULTYBEAUTY_LINK : "ALL" (whole store), brand names or brand URLs
+                                  → action 2 (+3). Plain JSON API, no browser or login.
+                                  Manual mode also has keyword search (1), categories
+                                  ranked by best sellers (6) and reviews (4, rare)
+  • Lemon8 (manual mode only): posts from the TH feed tabs (บิวตี้, แฟชั่น, …)
+                                  → action 6; full post detail (views, saves, hashtags,
+                                  text read from images) → action 3; comments + replies
+                                  → action 4; brand / keyword buzz (hashtag views, recent
+                                  posts, keyword page) from names or brand_master.xlsx
+                                  → action 1. Plain HTTP, no browser or login
   • TikTok Top Ads (manual mode only): TikTok Creative Center top auction ads
                                   for a country / period / industry → action 7;
-                                  top 100 trending hashtags → action 8
-                                  (both need a logged-in session — action 0 first)
+                                  top 100 trending hashtags → action 8;
+                                  top 100 trending videos → action 9
+                                  (all need a logged-in session — action 0 first)
 
 STEPS IN THE PIPELINE
 ──────────────────────
@@ -84,6 +95,9 @@ from scrapers import cloak_tesco          as tesco
 from scrapers import cloak_amazon_uk      as amazon_uk
 from scrapers import cloak_tiktok_topads  as tiktok_topads
 from scrapers import cloak_tiktok_hashtags as tiktok_hashtags
+from scrapers import cloak_tiktok_videos  as tiktok_videos
+from scrapers import cloak_multybeauty    as multybeauty
+from scrapers import cloak_lemon8         as lemon8
 
 # ════════════════════════════════════════════════════════════════════════════════
 # Config
@@ -107,6 +121,7 @@ PLATFORM_URL_KEYS: Dict[str, str] = {
     "superdrug": "SUPERDRUG_LINK",
     "tesco":   "TESCO_LINK",
     "amazon_uk": "AMAZON_UK_LINK",
+    "multybeauty": "MULTYBEAUTY_LINK",
 }
 
 # ════════════════════════════════════════════════════════════════════════════════
@@ -135,10 +150,15 @@ STEPS = {
             "      Tesco: keywords, or pasted search / category (/browse/…) URLs —\n"
             "             price, Clubcard price, GTIN, rating, aisle (48 per page)\n"
             "      Amazon UK: keywords or search URLs — price, rating, 'bought in past\n"
-            "             month', sponsored (keep pages low: default 3)"
+            "             month', sponsored (keep pages low: default 3)\n"
+            "      MULTY Beauty: keywords match product titles (mostly English)\n"
+            "      Lemon8: brand / keyword buzz — #hashtag all-time views + posts in the last\n"
+            "             N days, the site's keyword page (search or AI page with total\n"
+            "             reads), posts found; names typed or brand_master.xlsx (~10 s/brand)"
         ),
         "emoji": "🔍",
-        "platforms": ["shopee", "lazada", "watsons", "konvy", "pinduoduo", "taobao", "tesco", "amazon_uk"],
+        "platforms": ["shopee", "lazada", "watsons", "konvy", "pinduoduo", "taobao", "tesco", "amazon_uk",
+                      "multybeauty", "lemon8"],
     },
     2: {
         "name": "Collect Shop / Brand Products",
@@ -150,10 +170,12 @@ STEPS = {
             "      Pinduoduo: products from mall_id(s) or shop link(s); uses the saved\n"
             "                 session (run action 0 first if it has expired)\n"
             "      Superdrug: brand/category URL(s) or brand name(s) — price, EAN,\n"
-            "                 rating, review count, stock in one pass (fast)"
+            "                 rating, review count, stock in one pass (fast)\n"
+            "      MULTY Beauty: ALL = whole store (~2,700 products, under a minute),\n"
+            "                 or brand names / brand URLs — price, discount, sold count"
         ),
         "emoji": "🛍️",
-        "platforms": ["shopee", "lazada", "watsons", "pinduoduo", "superdrug"],
+        "platforms": ["shopee", "lazada", "watsons", "pinduoduo", "superdrug", "multybeauty"],
     },
     3: {
         "name": "Collect Product Details",
@@ -165,10 +187,16 @@ STEPS = {
             "      Tesco: ingredients, pack size, how to use, marketing copy, images\n"
             "      Amazon UK: BSR, bullets, ingredients, rating histogram, details tables\n"
             "      Taobao: brand, net content, origin, SPF, 备案号, SKUs/prices — best\n"
-            "              sellers from a search file only, ~40 pages/day, resumes daily"
+            "              sellers from a search file only, ~40 pages/day, resumes daily\n"
+            "      MULTY Beauty: sub-category, description, every shade/size with its\n"
+            "              price and stock, images (~1.5 s per product)\n"
+            "      Lemon8: per post — full text, hashtags, publish time, views, likes,\n"
+            "              saves, comment count, text read from the images (brand names),\n"
+            "              author followers (~2 s per post; post URLs/ids or a feed file)"
         ),
         "emoji": "📝",
-        "platforms": ["shopee", "lazada", "konvy", "pinduoduo", "taobao", "superdrug", "tesco", "amazon_uk"],
+        "platforms": ["shopee", "lazada", "konvy", "pinduoduo", "taobao", "superdrug", "tesco", "amazon_uk",
+                      "multybeauty", "lemon8"],
     },
     4: {
         "name": "Collect Reviews — With Comments",
@@ -181,10 +209,15 @@ STEPS = {
             "      Pinduoduo: scrape reviews by scrolling (capped per product)\n"
             "      Superdrug: PowerReviews, newest first (capped per product)\n"
             "      Tesco: clicks 'Show more reviews', 10 per click (capped per product)\n"
-            "      Amazon UK: only the reviews on the product page (~8–13, no sign-in)"
+            "      Amazon UK: only the reviews on the product page (~8–13, no sign-in)\n"
+            "      MULTY Beauty: reviews are rare — products with no rating are skipped\n"
+            "      Lemon8: post comments + replies (text, likes, time, commenter, whether\n"
+            "              the post's author answered) — 2 per call, capped per post;\n"
+            "              after action 3, posts with 0 comments are skipped"
         ),
         "emoji": "💬",
-        "platforms": ["shopee", "lazada", "watsons", "konvy", "pinduoduo", "superdrug", "tesco", "amazon_uk"],
+        "platforms": ["shopee", "lazada", "watsons", "konvy", "pinduoduo", "superdrug", "tesco", "amazon_uk",
+                      "multybeauty", "lemon8"],
     },
     5: {
         "name": "Collect Reviews — By Stars",
@@ -195,13 +228,19 @@ STEPS = {
     6: {
         "name": "Collect Category Products",
         "desc": (
-            "Scrape listings from the site's own category pages [Pinduoduo / Amazon UK]\n"
+            "Scrape listings from the site's own category pages [Pinduoduo / Amazon UK /\n"
+            "      MULTY Beauty / Lemon8 feed tabs]\n"
             "      Pinduoduo: 美妆 = every sub-category, 美妆/面膜 = one sub-category\n"
             "      Amazon UK: paste a category URL — top products of it and every\n"
-            "                 sub-category (Best Sellers top 100 + search pages)"
+            "                 sub-category (Best Sellers top 100 + search pages)\n"
+            "      MULTY Beauty: ALL = every sub-category, เมคอัพ = a category,\n"
+            "                 เมคอัพ/ปาก = one sub-category — ranked by best sellers\n"
+            "      Lemon8: posts from feed tabs (default บิวตี้) — the feed is an\n"
+            "                 endless recommended stream, so you set how many posts (likes,\n"
+            "                 author, text preview; add action 3 for views/saves/hashtags)"
         ),
         "emoji": "📂",
-        "platforms": ["pinduoduo", "amazon_uk"],
+        "platforms": ["pinduoduo", "amazon_uk", "multybeauty", "lemon8"],
     },
     7: {
         "name": "Collect Top Ads",
@@ -222,6 +261,16 @@ STEPS = {
             "      curve, top 3 creators (uses the same login as Top Ads)"
         ),
         "emoji": "#️⃣",
+        "platforms": ["tiktok_topads"],
+    },
+    9: {
+        "name": "Collect Trending Videos",
+        "desc": (
+            "TikTok Trends → Video: top 100 videos for US / JP / VN / TH / ID, 7 or 30\n"
+            "      days, by views / engagement / 6s views, optionally per content\n"
+            "      category — creator, followers, title, views, engagement, TikTok link"
+        ),
+        "emoji": "🎬",
         "platforms": ["tiktok_topads"],
     },
 }
@@ -392,20 +441,24 @@ def _ask_int(prompt: str, default: int, lo: int, hi: int) -> int:
     return default
 
 
-def _ask_periods(choices, default: int) -> List[int]:
-    """Periods in days, picked from `choices` (comma separated); ALL = every one."""
+def _ask_periods(choices) -> List[int]:
+    """Periods in days, picked from `choices` (comma separated).
+    Enter or ALL = every one (the default)."""
     shown = ", ".join(str(p) for p in choices)
     raw = safe_input(
-        f"Period(s) in days — {shown}, comma separated, or ALL [default: {default}]: ",
-        default=str(default),
+        f"Period(s) in days — {shown}, comma separated, or ALL [default: ALL]: ",
+        default="ALL",
     ).strip()
-    if raw.upper() == "ALL":
+    if not raw or raw.upper() == "ALL":
         return list(choices)
     numbers = [int(p) for p in re.findall(r"\d+", raw)]
     ignored = [p for p in numbers if p not in choices]
     if ignored:
         print(f"   ↳ ignored, not offered by the site: {', '.join(map(str, ignored))}")
-    return list(dict.fromkeys(p for p in numbers if p in choices)) or [default]
+    picked = list(dict.fromkeys(p for p in numbers if p in choices))
+    if not picked:
+        print("   ↳ no valid period — using ALL")
+    return picked or list(choices)
 
 
 def _is_all_brands_request(urls: List[str]) -> bool:
@@ -532,6 +585,98 @@ def _label_from_keywords(keywords: List[str]) -> str:
     return _slugify("_".join(keywords[:2])) if keywords else ""
 
 
+def _label_from_multybeauty(targets: List[str]) -> str:
+    """'ALL' → 'all_products'; '…/brand/1028/Canmake' → 'Canmake'; a brand name is used as-is."""
+    if _is_all_brands_request(targets):
+        return "all_products"
+    names = []
+    for t in targets[:2]:
+        match = re.search(r"/brand/\d+/([^/?#]+)", t)
+        names.append(match.group(1) if match else t)
+    return _label_from_keywords(names)
+
+
+def _ask_multybeauty_detail_count(df_list: pd.DataFrame) -> pd.DataFrame:
+    """For a big MULTY listing, ask how many products to open — highest sold_count first."""
+    df_unique = df_list.drop_duplicates("product_url")
+    if "sold_count" in df_unique.columns:
+        df_unique = df_unique.sort_values("sold_count", ascending=False, na_position="last", kind="mergesort")
+    total = len(df_unique)
+    if total <= 300:
+        return df_unique
+    minutes = total * 1.5 / 60
+    print(f"\nDetails take ~1.5 s per product — all {total:,} ≈ {minutes:.0f} min "
+          "(stoppable; resume with action 3 later).")
+    n_open = _ask_int("Open details for how many (best sellers first, 0 = skip)", total, 0, total)
+    return df_unique.head(n_open)
+
+
+def _ask_lemon8_resume(kind: str) -> bool:
+    """Offer to continue a Lemon8 feed / detail run from its checkpoint."""
+    saved = lemon8.checkpoint_summary(kind)
+    if not saved:
+        return False
+    if kind == "feed":
+        what = ", ".join(f"{feed} {n:,}" for feed, n in (saved.get("feeds") or {}).items())
+        print(f"\n💾 Lemon8 feed checkpoint from {saved['last_collected']}: {saved['rows']:,} post rows ({what})")
+        question = "Keep those posts and top each feed up to the new limit? (y/n) [default: y]: "
+    elif kind == "scan":
+        print(f"\n💾 Lemon8 keyword-scan checkpoint from {saved['last_collected']}: "
+              f"{saved.get('brands', saved['rows']):,} brand(s) / keyword(s) done")
+        question = "Continue from it and skip those brands? (y/n) [default: y]: "
+    else:
+        rows = f"{saved['rows']:,} comment rows from " if kind == "comment" else ""
+        print(f"\n💾 Lemon8 {kind} checkpoint from {saved['last_collected']}: {rows}{saved['posts']:,} post(s)")
+        question = "Continue from it and skip those posts? (y/n) [default: y]: "
+    return safe_input(question, default="y").strip().lower() in ("", "y", "yes")
+
+
+def _ask_lemon8_post_count(df_posts: pd.DataFrame, task: str, seconds_each: float,
+                           ask_above: int, sort_cols=("likes",)) -> pd.DataFrame:
+    """For a big Lemon8 post list, ask how many posts to open — sorted by the first of
+    sort_cols the file has (most commented / most liked first)."""
+    df_unique = df_posts.drop_duplicates("post_id") if "post_id" in df_posts.columns else df_posts
+    col = next((c for c in sort_cols if c in df_unique.columns), None)
+    if col:
+        df_unique = df_unique.sort_values(col, ascending=False, na_position="last", kind="mergesort")
+    total = len(df_unique)
+    if total <= ask_above:
+        return df_unique
+    minutes = total * seconds_each / 60
+    order = f"most {col.replace('comments', 'commented').replace('likes', 'liked')} first" if col else "in file order"
+    print(f"\n{task} take ~{seconds_each:g} s per post — all {total:,} ≈ {minutes:.0f} min "
+          "(stoppable; resume later).")
+    n_open = _ask_int(f"How many posts ({order}, 0 = skip)", total, 0, total)
+    return df_unique.head(n_open)
+
+
+def _get_lemon8_posts_input() -> Optional[pd.DataFrame]:
+    """Lemon8 posts for action 3 typed in, or read from a file with a post_url / post_id column."""
+    print("\nLemon8 posts: paste post URLs / ids, or give a file (.xlsx/.csv) with a")
+    print("post_url, product_url or post_id column (e.g. a lemon8_feed_*.xlsx from action 6).")
+    print("  1. Paste URL(s) / id(s) (comma separated)")
+    print("  2. Load from a file")
+    if safe_input("Enter choice (1 or 2) [default: 1]: ", default="1").strip() == "2":
+        path = Path(safe_input("Enter full path to file: ").strip().strip('"').strip("'"))
+        if not path.exists():
+            print(f"❌ File not found: {path}")
+            return None
+        try:
+            converters = {c: str for c in ("post_id", "author_id")}
+            df = (pd.read_excel(path, converters=converters) if path.suffix.lower() in (".xlsx", ".xls")
+                  else pd.read_csv(path, dtype=converters))
+        except Exception as exc:
+            print(f"❌ Failed to read '{path}': {exc}")
+            return None
+        if not {"post_url", "product_url", "post_id"} & set(df.columns):
+            print(f"❌ '{path.name}' has no post_url / product_url / post_id column. Found: {df.columns.tolist()}")
+            return None
+        print(f"✅ Loaded {len(df):,} row(s) from '{path.name}'")
+        return df
+    urls = get_list_input("Enter Lemon8 post URL(s) / id(s):")
+    return pd.DataFrame({"post_url": urls}) if urls else None
+
+
 def _label_from_superdrug(targets: List[str]) -> str:
     """'…/cerave/b/403790' → 'cerave'; a brand name is used as-is."""
     names = []
@@ -552,7 +697,9 @@ def _save_combined_excel(
     df_shop:   Optional[pd.DataFrame],
     df_detail: Optional[pd.DataFrame],
     df_review: Optional[pd.DataFrame],
+    key: str = "product_url",
 ) -> None:
+    """key = the column that joins the listing and detail sheets (Lemon8: post_id)."""
     has_shop   = df_shop   is not None and not df_shop.empty
     has_detail = df_detail is not None and not df_detail.empty
     has_review = df_review is not None and not df_review.empty
@@ -572,10 +719,10 @@ def _save_combined_excel(
     if has_detail: sheets["product_detail"] = df_detail.copy()
     if has_review: sheets["reviews"]        = df_review.copy()
 
-    if has_shop and has_detail:
-        detail_cols = [c for c in df_detail.columns if c not in df_shop.columns or c == "product_url"]
+    if has_shop and has_detail and key in df_shop.columns and key in df_detail.columns:
+        detail_cols = [c for c in df_detail.columns if c not in df_shop.columns or c == key]
         sheets["final_products"] = pd.merge(
-            df_shop, df_detail[detail_cols], on="product_url", how="left", suffixes=("", "_detail"),
+            df_shop, df_detail[detail_cols], on=key, how="left", suffixes=("", "_detail"),
         )
     elif has_detail and not has_shop:
         sheets["final_products"] = df_detail.copy()
@@ -920,6 +1067,40 @@ async def run_auto_pipeline(memory_path: Path = MEMORY_FILE) -> None:
             df_review=None,
         )
 
+    # ── MULTY Beauty ──────────────────────────────────────────────────────────
+    if "multybeauty" in active:
+        print_header("🧡 MULTY Beauty — Action 2: Brand / Whole-Store Products")
+        entries = platform_urls["multybeauty"]
+        context_label = _label_from_multybeauty(entries)
+        df_list_mb: Optional[pd.DataFrame] = None
+        df_detail_mb: Optional[pd.DataFrame] = None
+
+        try:
+            df_list_mb = await multybeauty.run_brand_products(entries)
+        except Exception as exc:
+            print(f"❌ MULTY Beauty action 2 error: {exc}")
+
+        if df_list_mb is not None and not df_list_mb.empty:
+            print(f"\n✅ {len(df_list_mb):,} product(s) collected from MULTY Beauty.")
+            df_for_detail = _ask_multybeauty_detail_count(df_list_mb)
+            if not df_for_detail.empty:
+                print_header("🧡 MULTY Beauty — Action 3: Product Details")
+                try:
+                    df_detail_mb = await multybeauty.run_product_detail(df_product=df_for_detail)
+                except Exception as exc:
+                    print(f"❌ MULTY Beauty action 3 error: {exc}")
+        else:
+            print("\n⚠️  No MULTY Beauty products were collected.")
+
+        _save_combined_excel(
+            platform="multybeauty",
+            selected_actions=[2, 3],
+            context_label=context_label,
+            df_shop=df_list_mb,
+            df_detail=df_detail_mb,
+            df_review=None,
+        )
+
     print_header("✅ Auto-Pipeline Complete")
     print(
         "\nNext steps in product_agent.py:\n"
@@ -948,9 +1129,11 @@ async def run_manual_pipeline() -> None:
     print("7. Superdrug 🟪  (UK)")
     print("8. Tesco     🔵  (UK)")
     print("9. Amazon UK 🟨  (run action 0 once first)")
-    print("10. TikTok Top Ads / Hashtags 🎵  (run action 0 once first)")
+    print("10. TikTok Top Ads / Hashtags / Videos 🎵  (run action 0 once first)")
+    print("11. MULTY Beauty 🧡  (TH, multybeauty.com)")
+    print("12. Lemon8 🍋  (TH, lemon8-app.com — beauty posts)")
 
-    platform_choice = safe_input("\nEnter choice (1-10): ").strip()
+    platform_choice = safe_input("\nEnter choice (1-12): ").strip()
     platform = (
         "shopee"  if platform_choice == "1" else
         "lazada"  if platform_choice == "2" else
@@ -962,6 +1145,8 @@ async def run_manual_pipeline() -> None:
         "tesco"   if platform_choice == "8" else
         "amazon_uk" if platform_choice == "9" else
         "tiktok_topads" if platform_choice == "10" else
+        "multybeauty" if platform_choice == "11" else
+        "lemon8"  if platform_choice == "12" else
         None
     )
 
@@ -1022,6 +1207,40 @@ async def run_manual_pipeline() -> None:
             elif platform == "tiktok_topads":
                 await tiktok_topads.create_tiktok_session()
 
+        # ── Action 1 : Brand / keyword scan (Lemon8) ──────────────────────────
+        elif action == 1 and platform == "lemon8":
+            print("\nLemon8 brand / keyword scan: for each name it tries the hashtag (#name, lower case,")
+            print("no spaces) and opens the site's keyword page. Type names comma separated — use |")
+            print("for one brand's other names, e.g.  mistine|มิสทีน , srichand|ศรีจันทร์ , กันแดด")
+            print("— or give a file (.xlsx/.csv): brand_master.xlsx uses keyword_en / keyword_th / aliases.")
+            default_file = Path("brand_master.xlsx")
+            hint = f" [Enter = {default_file}]" if default_file.exists() else ""
+            raw = safe_input(f"Names or file path{hint}: ").strip().strip('"').strip("'")
+            brands_file, keywords = None, []
+            if not raw and default_file.exists():
+                brands_file = str(default_file)
+            elif raw.lower().endswith((".xlsx", ".xls", ".csv")):
+                if not Path(raw).exists():
+                    print(f"❌ File not found: {raw}. Skipping.")
+                    continue
+                brands_file = raw
+            else:
+                keywords = [k.strip() for k in raw.split(",") if k.strip()]
+            if not brands_file and not keywords:
+                print("❌ No names given. Skipping.")
+                continue
+            days = _ask_int("Hashtag posts from the last how many days", lemon8.DEFAULT_SCAN_DAYS, 1, 3650)
+            max_brands = (_ask_int("Brands in this run (0 = all remaining)", 0, 0, 100000) or None
+                          if brands_file else None)
+            resume = _ask_lemon8_resume("scan")
+            collected_df = await lemon8.run_keyword_scan(
+                keywords=keywords, brands_file=brands_file, days=days,
+                max_brands=max_brands, resume=resume,
+            )
+            df_shop = collected_df
+            if not context_label:
+                context_label = Path(brands_file).stem if brands_file else _label_from_keywords(keywords)
+
         # ── Action 1 : Search by Keyword ──────────────────────────────────────
         elif action == 1:
             if platform == "tesco":
@@ -1029,6 +1248,9 @@ async def run_manual_pipeline() -> None:
                 print("  cerave , https://www.tesco.com/shop/en-GB/browse/health-and-beauty/face-skincare/all")
             elif platform == "amazon_uk":
                 print("\nAmazon UK: type keywords, or paste amazon.co.uk search URLs (filters are kept).")
+            elif platform == "multybeauty":
+                print("\nMULTY Beauty: keywords match product titles, which are mostly English")
+                print("  (e.g. sunscreen , cushion , serum). For a whole brand use action 2 instead.")
             konvy_all_brands = False
             if platform == "konvy":
                 print("\nKonvy:  [1] specific brands / keywords")
@@ -1118,6 +1340,11 @@ async def run_manual_pipeline() -> None:
                 )
                 collected_df = df_search
                 df_shop = df_search
+            elif platform == "multybeauty":
+                resume = _ask_resume(multybeauty, "MULTY Beauty", "listing")
+                df_search = await multybeauty.run_search_keyword(keywords, resume=resume)
+                collected_df = df_search
+                df_shop = df_search
 
             product_urls: List[str] = (
                 df_search["product_url"].dropna().unique().tolist()
@@ -1134,7 +1361,7 @@ async def run_manual_pipeline() -> None:
                 print(f"\n✅ {len(product_urls)} product(s) found — "
                       + ("details for the best sellers follow in action 3." if 3 in selected_actions
                          else "for product details run action 3 with this search file."))
-            elif product_urls and platform in ("tesco", "amazon_uk") and 3 in selected_actions:
+            elif product_urls and platform in ("tesco", "amazon_uk", "multybeauty") and 3 in selected_actions:
                 print(f"\n✅ {len(product_urls)} product(s) found — details follow in action 3.")
             elif product_urls:
                 print(f"\n✅ {len(product_urls)} product(s) found.")
@@ -1150,6 +1377,9 @@ async def run_manual_pipeline() -> None:
                         df_detail = await tesco.run_product_detail(df_product=df_search)
                     elif platform == "amazon_uk":
                         df_detail = await amazon_uk.run_product_detail(df_product=df_search)
+                    elif platform == "multybeauty":
+                        df_detail = await multybeauty.run_product_detail(
+                            df_product=_ask_multybeauty_detail_count(df_search))
 
         # ── Action 2 : Shop / Brand Products ──────────────────────────────────
         elif action == 2:
@@ -1218,6 +1448,20 @@ async def run_manual_pipeline() -> None:
                     context_label = _label_from_superdrug(targets)
                 collected_df = await superdrug.run_brand_products(targets, max_products_per_target=limit)
                 df_shop = collected_df
+            elif platform == "multybeauty":
+                print("\nMULTY Beauty: type ALL for the whole store (~2,700 products, under a minute),")
+                print("or brand names / brand URLs, e.g.  Canmake , cosrx , "
+                      "https://www.multybeauty.com/brand/1761/Srichand")
+                print("(a name also matches the site's duplicate entries: cosrx → CosRx + CosRx_C)")
+                targets = get_list_input("ALL, or brand name(s) / URL(s):")
+                if not targets:
+                    print("❌ No brands provided. Skipping.")
+                    continue
+                if not context_label:
+                    context_label = _label_from_multybeauty(targets)
+                resume = _ask_resume(multybeauty, "MULTY Beauty", "listing")
+                collected_df = await multybeauty.run_brand_products(targets, resume=resume)
+                df_shop = collected_df
             else:
                 shop_urls = get_list_input("Enter shop URL(s):")
                 if not shop_urls:
@@ -1272,6 +1516,38 @@ async def run_manual_pipeline() -> None:
             if not context_label and not collected_df.empty:
                 context_label = _label_from_keywords([str(collected_df["best_rank_category"].iloc[0]).split(" > ")[0]])
 
+        # ── Action 6 : Category Products (MULTY Beauty) ───────────────────────
+        elif action == 6 and platform == "multybeauty":
+            print("\nMULTY Beauty categories (category: sub-categories):")
+            print(await multybeauty.category_menu_text())
+            print("\nEnter = ALL (every sub-category), or e.g.  เมคอัพ  (a whole category),")
+            print("เมคอัพ/ปาก  (one sub-category), เมคอัพ/*  (each sub-category of it), or category URLs.")
+            categories = get_list_input("Categories [Enter = ALL]:") or ["ALL"]
+            limit = _ask_int("Max products per (sub-)category (0 = all)", 0, 0, 100000)
+            resume = _ask_resume(multybeauty, "MULTY Beauty", "listing")
+            collected_df = await multybeauty.run_category_products(
+                categories, max_products_per_target=limit or None, resume=resume,
+            )
+            df_shop = collected_df
+            if not context_label:
+                context_label = _label_from_keywords(categories)
+
+        # ── Action 6 : Feed posts (Lemon8) ────────────────────────────────────
+        elif action == 6 and platform == "lemon8":
+            print("\nLemon8 feed tabs (slug  Thai name):")
+            print(lemon8.feed_menu_text())
+            print("\nEnter = บิวตี้ (beauty), or slugs / Thai names / feed URLs, or ALL (every tab except")
+            print("สำหรับคุณ). Note: สกินแคร์ is nearly empty on the web — skincare posts are inside บิวตี้.")
+            feeds = get_list_input("Feeds [Enter = beauty]:") or list(lemon8.DEFAULT_FEEDS)
+            print("\nThe feed is an endless recommended stream (different posts every time), so set how")
+            print("many posts to collect per feed — ~2 s per 10 posts (500 ≈ 2 min).")
+            limit = _ask_int("Posts per feed", lemon8.DEFAULT_MAX_POSTS_PER_FEED, 1, 100000)
+            resume = _ask_lemon8_resume("feed")
+            collected_df = await lemon8.run_feed_posts(feeds, max_posts_per_feed=limit, resume=resume)
+            df_shop = collected_df
+            if not context_label:
+                context_label = _label_from_keywords(feeds)
+
         # ── Action 6 : Category Products (Pinduoduo) ──────────────────────────
         elif action == 6:
             print("\nPress Enter to pick from Pinduoduo's current category list, or type")
@@ -1309,7 +1585,7 @@ async def run_manual_pipeline() -> None:
             default_country = tiktok_topads.DEFAULT_COUNTRY
             country = safe_input(f"Country code [default: {default_country}]: ",
                                  default=default_country).strip().upper() or default_country
-            periods = _ask_periods(tiktok_topads.PERIODS, tiktok_topads.DEFAULT_PERIOD)
+            periods = _ask_periods(tiktok_topads.PERIODS)
             orders = list(tiktok_topads.SORT_OPTIONS)
             print("\nSort order (sets the rank column):")
             for i, key in enumerate(orders, 1):
@@ -1333,7 +1609,7 @@ async def run_manual_pipeline() -> None:
             default_country = tiktok_hashtags.DEFAULT_COUNTRY
             country = safe_input(f"Country code [default: {default_country}]: ",
                                  default=default_country).strip().upper() or default_country
-            periods = _ask_periods(tiktok_hashtags.PERIODS, tiktok_hashtags.DEFAULT_PERIOD)
+            periods = _ask_periods(tiktok_hashtags.PERIODS)
             print("\nIndustries: Enter = all industries, or names / ids, comma separated:")
             print("  " + ", ".join(tiktok_hashtags.INDUSTRIES.values()))
             industries = [s.strip() for s in safe_input("Industries: ").split(",") if s.strip()]
@@ -1346,6 +1622,91 @@ async def run_manual_pipeline() -> None:
             )
             if not context_label:
                 context_label = _label_from_keywords([country] + industries)
+
+        # ── Action 9 : TikTok trending videos ─────────────────────────────────
+        elif action == 9:
+            countries = tiktok_videos.COUNTRIES
+            country = safe_input(
+                f"Country code — {', '.join(countries)} [default: {tiktok_videos.DEFAULT_COUNTRY}]: ",
+                default=tiktok_videos.DEFAULT_COUNTRY,
+            ).strip().upper() or tiktok_videos.DEFAULT_COUNTRY
+            if country not in countries:
+                print(f"❌ The video page only covers {', '.join(countries)}. Skipping.")
+                continue
+            periods = _ask_periods(tiktok_videos.PERIODS)
+            sort_keys = list(tiktok_videos.SORTS)
+            print("\nSort order (sets the rank column):")
+            for i, key in enumerate(sort_keys, 1):
+                print(f"  [{i}] {tiktok_videos.SORTS[key][1]}")
+            raw = safe_input("Choose, comma separated, or ALL [default: 1]: ", default="1").strip()
+            if raw.upper() == "ALL":
+                sorts = sort_keys
+            else:
+                picks = [int(p) for p in re.findall(r"\d+", raw) if 1 <= int(p) <= len(sort_keys)]
+                sorts = list(dict.fromkeys(sort_keys[p - 1] for p in picks)) or [sort_keys[0]]
+            print("\nContent categories: Enter = all, or names / ids, comma separated:")
+            print("  " + ", ".join(tiktok_videos.CATEGORIES.values()))
+            categories = [s.strip() for s in safe_input("Categories: ").split(",") if s.strip()]
+            max_items = _ask_int("Max videos per list (0 = all 100)", 0, 0, 100)
+
+            collected_df = await tiktok_videos.run_trending_videos(
+                country=country, periods=periods, sorts=sorts, categories=categories,
+                max_items_per_list=max_items or None,
+                ask=lambda prompt: asyncio.to_thread(safe_input, prompt),
+            )
+            if not context_label:
+                context_label = _label_from_keywords([country] + categories)
+
+        # ── Action 3 : Post detail (Lemon8) ───────────────────────────────────
+        elif action == 3 and platform == "lemon8":
+            source_df = collected_df
+            if source_df is not None and not source_df.empty and "post_id" in source_df.columns:
+                print(f"🔗 Using the {source_df['post_id'].nunique():,} post(s) from the previous step …")
+            else:
+                source_df = _get_lemon8_posts_input()
+                if source_df is None or source_df.empty:
+                    print("❌ No Lemon8 posts provided. Skipping.")
+                    continue
+                collected_df = source_df
+                if not context_label:
+                    context_label = "posts"
+            df_for_detail = _ask_lemon8_post_count(source_df, "Post details", 2, 300)
+            if df_for_detail.empty:
+                print("ℹ️  0 posts picked — skipping details.")
+                continue
+            resume = _ask_lemon8_resume("detail")
+            df_detail = await lemon8.run_post_detail(df_posts=df_for_detail, resume=resume)
+
+        # ── Action 4 : Comments (Lemon8) ──────────────────────────────────────
+        elif action == 4 and platform == "lemon8":
+            # Prefer the detail file (comment counts → posts with 0 comments are skipped).
+            source_df = next((d for d in (df_detail, collected_df)
+                              if d is not None and not d.empty and "post_id" in d.columns), None)
+            if source_df is not None:
+                print(f"🔗 Using the {source_df['post_id'].nunique():,} post(s) from the previous step …")
+            else:
+                source_df = _get_lemon8_posts_input()
+                if source_df is None or source_df.empty:
+                    print("❌ No Lemon8 posts provided. Skipping.")
+                    continue
+                collected_df = source_df
+                if not context_label:
+                    context_label = "posts"
+            print("\nLemon8 gives 2 comments per call (~1.5 s), plus one call per comment that has replies.")
+            df_for_comments = _ask_lemon8_post_count(source_df, "Comments", 20, 50,
+                                                     sort_cols=("comments", "likes"))
+            if df_for_comments.empty:
+                print("ℹ️  0 posts picked — skipping comments.")
+                continue
+            cap = _ask_int("Max comment + reply rows per post (0 = all)",
+                           lemon8.DEFAULT_MAX_COMMENTS_PER_POST, 0, 100000)
+            replies = safe_input("Include replies to comments? (y/n) [default: y]: ",
+                                 default="y").strip().lower() not in ("n", "no")
+            resume = _ask_lemon8_resume("comment")
+            df_review = await lemon8.run_post_comments(
+                df_posts=df_for_comments, max_comments_per_post=cap or None,
+                include_replies=replies, resume=resume,
+            )
 
         # ── Actions 3 / 4 / 5 ────────────────────────────────────────────────
         elif action in (3, 4, 5):
@@ -1440,6 +1801,17 @@ async def run_manual_pipeline() -> None:
                     )
                     if collected_df is None or collected_df.empty:
                         collected_df = df_detail
+                elif platform == "multybeauty":
+                    has_df = (collected_df is not None and not collected_df.empty
+                              and "product_url" in collected_df.columns)
+                    df_for_detail = _ask_multybeauty_detail_count(collected_df) if has_df else None
+                    resume = _ask_resume(multybeauty, "MULTY Beauty", "detail")
+                    df_detail = await multybeauty.run_product_detail(
+                        product_urls=None if has_df else product_urls,
+                        df_product=df_for_detail, resume=resume,
+                    )
+                    if collected_df is None or collected_df.empty:
+                        collected_df = df_detail
 
             elif action == 4:
                 if platform == "shopee":
@@ -1484,6 +1856,17 @@ async def run_manual_pipeline() -> None:
                     df_review = await amazon_uk.run_product_reviews(
                         product_urls=product_urls, df_product=collected_df, resume=resume,
                     )
+                elif platform == "multybeauty":
+                    # The listing / detail file carries rating (and review_count) for every
+                    # product, so products without reviews are skipped without a call.
+                    source_df = (collected_df if collected_df is not None and not collected_df.empty
+                                 else df_detail)
+                    has_df = source_df is not None and not source_df.empty
+                    resume = _ask_resume(multybeauty, "MULTY Beauty", "review")
+                    df_review = await multybeauty.run_product_reviews(
+                        product_urls=None if has_df else product_urls,
+                        df_product=source_df if has_df else None, resume=resume,
+                    )
 
             elif action == 5:
                 if platform == "shopee":
@@ -1494,7 +1877,7 @@ async def run_manual_pipeline() -> None:
     # ── 4. Combined output ────────────────────────────────────────────────────
     # Tesco / Amazon UK / Taobao listings come from action 1 (search), so it counts as the "shop" sheet
     ran_shop   = bool({2, 6} & set(selected_actions)) or (
-        platform in ("tesco", "amazon_uk", "taobao") and 1 in selected_actions)
+        platform in ("tesco", "amazon_uk", "taobao", "multybeauty", "lemon8") and 1 in selected_actions)
     ran_detail = 3 in selected_actions
     ran_review = bool({4, 5} & set(selected_actions))
 
@@ -1507,6 +1890,7 @@ async def run_manual_pipeline() -> None:
             df_shop=df_shop,
             df_detail=df_detail,
             df_review=df_review,
+            key="post_id" if platform == "lemon8" else "product_url",
         )
 
     print_header("✅ All Selected Tasks Complete!")

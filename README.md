@@ -10,6 +10,8 @@
 | ไทย | Lazada | `scrapers/cloak_lazada.py` |
 | ไทย | Watsons | `scrapers/cloak_watsons.py` |
 | ไทย | Konvy | `scrapers/cloak_konvy.py` |
+| ไทย | MULTY Beauty (multybeauty.com) | `scrapers/cloak_multybeauty.py` |
+| ไทย | Lemon8 (โพสต์ใน feed บิวตี้ ฯลฯ) | `scrapers/cloak_lemon8.py` |
 | จีน | Pinduoduo | `scrapers/cloak_pinduoduo.py` |
 | จีน | Taobao | `scrapers/cloak_taobao.py` |
 | UK | Superdrug | `scrapers/cloak_superdrug.py` |
@@ -17,6 +19,7 @@
 | UK | Amazon UK | `scrapers/cloak_amazon_uk.py` |
 | ทุกประเทศ (ค่าเริ่มต้น TH) | TikTok Top Ads (Creative Center) | `scrapers/cloak_tiktok_topads.py` |
 | ทุกประเทศ (ค่าเริ่มต้น TH) | TikTok Hashtag ยอดนิยม (Trends) | `scrapers/cloak_tiktok_hashtags.py` |
+| US / JP / VN / TH / ID | TikTok วิดีโอยอดนิยม (Trends) | `scrapers/cloak_tiktok_videos.py` |
 
 ## โครงสร้างโปรเจกต์
 
@@ -87,8 +90,13 @@ python scripts/scrape_lemon8_search.py --keyword "..." --urls-file urls.txt
   hashtag ต่อประเทศ / ช่วงเวลา (7, 30, 90 วัน) / อุตสาหกรรม พร้อมจำนวนโพสต์ ยอดวิว
   กราฟความนิยมรายวัน และครีเอเตอร์ 3 อันดับแรก หรือรันตรง ๆ:
   `python -m scrapers.cloak_tiktok_hashtags --periods 30 --industries "Beauty & Personal Care"`
-- TikTok ช่วงเวลา: พิมพ์ `ALL` ในเมนู (หรือ `--periods all`) = ทุกช่วงที่เว็บมี
-  (Top Ads: 7, 30, 180 วัน · Hashtag: 7, 30, 90 วัน) รวมในไฟล์เดียว แยกด้วยคอลัมน์ `period_days`
+- TikTok วิดีโอยอดนิยม: Manual → `10` → action 9 — top 100 วิดีโอ (เฉพาะ US, JP, VN, TH, ID)
+  ช่วง 7 หรือ 30 วัน เรียงตามยอดวิว / engagement / ดูเกิน 6 วิ เลือกหมวดเนื้อหาได้
+  (เช่น `Beauty & Care`) — ได้ลิงก์ TikTok, ครีเอเตอร์, ผู้ติดตาม, ยอดวิว, engagement หรือรันตรง ๆ:
+  `python -m scrapers.cloak_tiktok_videos --periods 30 --sorts all --categories "Beauty & Care"`
+- TikTok ช่วงเวลา: ค่าเริ่มต้นคือ `ALL` (กด Enter ในเมนู หรือไม่ใส่ `--periods`) = ทุกช่วงที่เว็บมี
+  (Top Ads: 7, 30, 180 วัน · Hashtag: 7, 30, 90 วัน · วิดีโอ: 7, 30 วัน) รวมในไฟล์เดียว
+  แยกด้วยคอลัมน์ `period_days` — อยากได้ช่วงเดียวให้พิมพ์ตัวเลข เช่น `30`
 - TikTok ทั้งสองแบบ: อย่าย่อหน้าต่างเบราว์เซอร์ระหว่างรัน (หน้าเว็บโหลดเพิ่มเฉพาะตอนที่แสดงบนจอ)
 - Watsons โหมด **ทุกแบรนด์**: Manual → Watsons → action 2 → เลือก `2` (หรือใส่ `"ALL"`
   ใน `WATSONS_LINK` ของไฟล์ memory) — วนทุกแบรนด์ใน `/th/b/brandlist` (~755 แบรนด์)
@@ -96,5 +104,56 @@ python scripts/scrape_lemon8_search.py --keyword "..." --urls-file urls.txt
   และเลือกเก็บเฉพาะรายชื่อสินค้า+URL (เร็ว, ไว้ทำ action 3 ทีหลัง) หรือ detail เต็ม
   หน่วงระหว่างแบรนด์ 10–15 วินาทีตาม robots.txt (Crawl-delay 10; ขอให้เข้าช่วง 11:00–15:45 น.)
   ผลอยู่ที่ `data/watsons/collected_data/watsons_all_brands*_<เวลา>.xlsx` + ไฟล์สรุปรายแบรนด์
+- MULTY Beauty: Manual → `11` — ไม่ต้อง login และไม่เปิดเบราว์เซอร์ (เรียก JSON API ของเว็บตรง ๆ
+  ด้วย `requests`) เว็บไม่มี robots.txt
+  - action 2: พิมพ์ `ALL` = ทั้งร้าน (~2,700 ชิ้น ไม่ถึง 1 นาที) หรือชื่อแบรนด์ / ลิงก์แบรนด์
+    (`cosrx` จะรวม `CosRx` + `CosRx_C` ที่เว็บแยกไว้ให้ด้วย; แบรนด์ที่ไม่อยู่ในหน้ารวมแบรนด์ของเว็บ
+    เช่น Cathy Doll, KIKI&CO, VT จะหาให้จากชื่อสินค้าอัตโนมัติ)
+  - action 6: กด Enter = ทุกหมวดย่อย หรือ `เมคอัพ`, `เมคอัพ/ปาก`, `เมคอัพ/*` — มีคอลัมน์ `rank` ตามยอดขาย
+  - action 1: ค้นจากชื่อสินค้า (ชื่อส่วนใหญ่เป็นภาษาอังกฤษ เช่น `sunscreen` ได้มากกว่า `กันแดด`)
+  - action 3: หมวดย่อย, คำอธิบาย, ทุกสี/ขนาดพร้อมราคาและ stock, รูป (~1.5 วินาที/ชิ้น — ถ้าเกิน 300 ชิ้น
+    จะถามว่าจะเปิดกี่ชิ้น เรียงจากขายดีสุด)
+  - action 4: รีวิวมีน้อยมาก — ข้ามสินค้าที่ไม่มีคะแนนโดยไม่เรียก API
+  - ข้อควรรู้: `sold_count_text` คือยอด "ขายแล้ว" สะสมที่เว็บแสดง (เช่น `15.49k`) — `sold_count` แปลงเป็น
+    ตัวเลขโดยประมาณ (15,490) · `stock` เป็น 0 แทบทุกชิ้น (เว็บขึ้น "สินค้าหมด" ทั้งร้าน ณ พ.ย. 2026)
+  - Auto: ใส่ `"MULTYBEAUTY_LINK": ["ALL"]` (หรือชื่อแบรนด์ / ลิงก์) ในไฟล์ memory → action 2 + 3
+  - หรือรันตรง ๆ: `python -m scrapers.cloak_multybeauty --all --detail 100`
+    (`--brands "Canmake,cosrx"`, `--categories "เมคอัพ/ปาก"`, `--keywords sunscreen`, `--sort best_seller`)
+- Lemon8: Manual → `12` — ไม่ต้อง login และไม่เปิดเบราว์เซอร์ (อ่านข้อมูลที่เว็บฝังมาในหน้า + JSON ตอน
+  "โหลดเพิ่ม" ด้วย `requests`) robots.txt อนุญาตทุก bot
+  - action 6: เก็บโพสต์จาก feed (กด Enter = `บิวตี้`; ใส่ `fashion`, `แฟชั่น`, ลิงก์ feed หรือ `ALL` ได้)
+    feed เป็นแบบ "แนะนำ" ที่สุ่มใหม่ทุกครั้งและไม่มีจุดจบ จึงต้องกำหนดจำนวนโพสต์ต่อ feed (ค่าเริ่มต้น 500
+    ≈ 2 นาที) — ได้ชื่อโพสต์, ข้อความย่อ, ไลก์, ผู้โพสต์, วันที่โดยประมาณ (อ่านจากเลข id โพสต์)
+  - action 3: รายละเอียดทีละโพสต์ (~2 วินาที/โพสต์; ถ้าเกิน 300 จะถามว่าจะเปิดกี่โพสต์ เรียงจากไลก์มากสุด) —
+    เนื้อหาเต็ม, hashtag, วันโพสต์, ยอดวิว, ไลก์, เซฟ, จำนวนคอมเมนต์, engagement rate,
+    `image_text_ocr` (ข้อความที่เว็บอ่านจากรูป — มักมีชื่อแบรนด์/สินค้าบนแพ็กเกจ), สรุป AI ของเว็บ,
+    ผู้ติดตามของคนโพสต์ — ใช้ไฟล์จาก action 6 หรือวางลิงก์ / เลข id โพสต์เองก็ได้
+  - action 4: คอมเมนต์ + คำตอบกลับ (ข้อความ, ไลก์, เวลา, คนคอมเมนต์, `is_post_author` = เจ้าของโพสต์ตอบเอง)
+    คำตอบเรียงต่อท้ายคอมเมนต์ของมัน — เว็บให้ทีละ 2 คอมเมนต์ (~1.5 วินาที/ครั้ง) จึงจำกัดจำนวนแถวต่อโพสต์
+    (ค่าเริ่มต้น 100 รวมคำตอบ, `0` = ทั้งหมด) · ถ้ามาจาก action 3 จะข้ามโพสต์ที่มี 0 คอมเมนต์และเรียงโพสต์ที่
+    คอมเมนต์เยอะสุดก่อน · ถ้าเกิน 50 โพสต์จะถามว่าจะเก็บกี่โพสต์ · ลำดับคอมเมนต์เป็นแบบ "ยอดนิยม" ของเว็บ
+    ไม่ใช่ตามเวลา
+  - action 1: กระแสแบรนด์ / คีย์เวิร์ด — พิมพ์ชื่อคั่นด้วย `,` (ใช้ `|` รวมชื่ออื่นของแบรนด์เดียวกัน เช่น
+    `mistine|มิสทีน , srichand|ศรีจันทร์`) หรือกด Enter = อ่าน `brand_master.xlsx` (คอลัมน์ `keyword_en`,
+    `keyword_th`, `aliases`) หรือใส่ path ไฟล์ .xlsx/.csv ที่มีคอลัมน์ brand / keyword / name
+    - ต่อชื่อ: ลอง hashtag (`#ชื่อ` ตัวพิมพ์เล็ก ไม่มีเว้นวรรค — เว็บแยกตัวพิมพ์เล็ก/ใหญ่) → ยอดวิวสะสม, ผู้ติดตาม,
+      จำนวนโพสต์ใน N วันล่าสุด (ค่าเริ่มต้น 30) และเปิดหน้าคีย์เวิร์ดของเว็บ (หน้าค้นหา หรือหน้า AI "experience"
+      ที่มียอดอ่านรวม)
+    - ไฟล์ `lemon8_keyword_scan_<เวลา>.xlsx` มี 2 ชีต: `summary` (1 แถวต่อแบรนด์) และ `posts` (โพสต์ที่เจอ +
+      `found_via`, `mentions_brand` = โพสต์พูดถึงแบรนด์จริง — ผลค้นหาของชื่อสั้น/คำทั่วไปมักไม่ตรง)
+    - ชื่อไทยกับอังกฤษคนละ hashtag และต่างกันมาก (#srichand 30 วิว vs #ศรีจันทร์ 3.8 ล้าน) — ใส่ชื่อไทยด้วยเสมอ;
+      ใน brand_master มีชื่อไทยแค่ 37 จาก 155 แบรนด์ และบางชื่อสะกดต่างจากที่คนใช้ (มิสทิน vs #มิสทีน)
+    - ~10 วินาที/แบรนด์ (155 แบรนด์ ≈ 30 นาที) ตั้งจำนวนแบรนด์ต่อรอบและรันต่อได้ · เลือก `1,3` เพื่อเอายอดวิว/เซฟ
+      ของโพสต์ที่เจอ
+  - เลือก `6,3` (หรือ `6,3,4`, `1,3,4`) จะได้ไฟล์รวมใน `data/combined_output/` (ชีต `final_products` = โพสต์ +
+    รายละเอียด จับคู่ด้วย `post_id`, ชีต `reviews` = คอมเมนต์)
+  - ข้อควรรู้: แท็บ `สกินแคร์` บนเว็บแทบว่าง (มี 2 โพสต์ที่ไม่เกี่ยวกับสกินแคร์ ณ พ.ย. 2026) — โพสต์สกินแคร์
+    อยู่ใน `บิวตี้` อยู่แล้ว · feed บิวตี้มีเรื่องทำผม / ทำเล็บ / ทำฟันปนมาด้วย · ลิงก์รูป (`cover_url`)
+    หมดอายุภายในไม่กี่วัน · สคริปต์เก่า `scripts/lemon8_scraper.py` อ่านคอมเมนต์ด้วยชื่อฟิลด์เดิมที่เว็บเลิกใช้แล้ว
+  - หรือรันตรง ๆ: `python -m scrapers.cloak_lemon8 --feeds beauty --max 500 --detail 100 --comments 20`
+    (`--posts "<ลิงก์หรือ id>,…"` = รายละเอียด (+ คอมเมนต์ถ้าใส่ `--comments -1`), `--max-comments 0` = ทุกคอมเมนต์,
+    `--no-replies` = ไม่เอาคำตอบกลับ, `--resume` = ต่อจาก checkpoint)
+    · สแกนแบรนด์: `python -m scrapers.cloak_lemon8 --brands-file brand_master.xlsx --days 30 --max-brands 20`
+    หรือ `--keywords "mistine|มิสทีน,srichand|ศรีจันทร์"`
 - `scrap_agent.py` ใช้ไฟล์ memory JSON ที่ `MEMORY_FILE` (แก้ path ได้ในไฟล์
   หรือพิมพ์ path ใหม่ตอนรัน)
