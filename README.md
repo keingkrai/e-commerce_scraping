@@ -71,6 +71,36 @@ python scripts/scrape_target_skus.py "path\to\dd_target_skus_REVISED.xlsx"
 python scripts/scrape_lemon8_search.py --keyword "..." --urls-file urls.txt
 ```
 
+### เปลี่ยน browser engine
+
+ทุก scraper เปิดเบราว์เซอร์ผ่าน `scrapers/_browser.py` เลือก engine ได้ด้วย env var
+(ค่าเริ่มต้น = `cloak` เหมือนเดิม):
+
+| ค่า | engine | หมายเหตุ |
+|---|---|---|
+| `cloak` | CloakBrowser (Chromium) | มี humanize |
+| `patchright` | Patchright (Chrome/Chromium) | ไม่มี humanize, ใช้ Google Chrome ถ้ามีในเครื่อง |
+| `camoufox` | Camoufox (Firefox) | มี humanize, เปิดครั้งแรกช้า |
+
+```powershell
+$env:SCRAPER_BROWSER = "camoufox"; python scrap_agent.py          # ทุกเว็บ
+$env:SCRAPER_BROWSER_SHOPEE = "patchright"; python scrap_agent.py  # เฉพาะ Shopee
+```
+
+engine อื่นที่ไม่ใช่ `cloak` ใช้โฟลเดอร์ profile แยก (`..._session__camoufox`) —
+เว็บที่ต้อง login ต้องรัน action 0 ใหม่หนึ่งครั้งต่อ engine
+
+เทียบ engine บนเว็บจริงก่อนเลือก:
+
+```bash
+python scripts/browser_benchmark.py --site konvy               # ทุก engine
+python scripts/browser_benchmark.py --site tesco --rounds 2 --engines cloak,camoufox
+python scripts/browser_benchmark.py --site fingerprint         # bot.sannysoft.com
+```
+
+ผลอยู่ที่ `data/browser_benchmark/<site>_<เวลา>/results.xlsx` (sheet `summary` + `visits`)
+พร้อม screenshot ทุกหน้า
+
 ### หมายเหตุ
 
 - Pinduoduo / Taobao ต้อง login ก่อน (action 0) — session จะเก็บไว้ใน

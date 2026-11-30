@@ -31,7 +31,7 @@ from typing import Dict, List, Optional
 
 import pandas as pd
 from pydantic import BaseModel, Field
-from cloakbrowser import launch_persistent_context_async
+from scrapers._browser import launch_persistent_context_async
 
 # ════════════════════════════════════════════════════════════════
 # Directories & Config

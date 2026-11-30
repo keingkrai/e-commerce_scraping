@@ -71,7 +71,7 @@ from typing import Dict, Iterator, List, Optional, Tuple
 from urllib.parse import parse_qs, quote, urlparse
 
 import pandas as pd
-from cloakbrowser import launch_persistent_context_async
+from scrapers._browser import launch_persistent_context_async
 
 # ════════════════════════════════════════════════════════════════
 # Directories & Config

@@ -41,7 +41,7 @@ from urllib.parse import quote, unquote, urlparse
 
 import pandas as pd
 from bs4 import BeautifulSoup
-from cloakbrowser import launch_persistent_context_async
+from scrapers._browser import launch_persistent_context_async
 
 # ════════════════════════════════════════════════════════════════
 # Directories & Config

@@ -1,4 +1,6 @@
 cloakbrowser
+patchright      # optional engine — SCRAPER_BROWSER=patchright (then: python -m patchright install chromium)
+camoufox        # optional engine — SCRAPER_BROWSER=camoufox  (then: python -m camoufox fetch)
 pandas
 pydantic
 requests

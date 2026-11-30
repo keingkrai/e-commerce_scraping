@@ -26,7 +26,7 @@ from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional
 from urllib.parse import quote, quote_plus
-from cloakbrowser import launch_persistent_context_async
+from scrapers._browser import launch_persistent_context_async
 from pydantic import BaseModel, Field
 API_KEY =  os.environ.get("OPEN_ROUTER_API") or os.environ.get("OPENROUTER_API_KEY", "")
 

@@ -9,7 +9,7 @@ import pandas as pd
 from pathlib import Path
 from datetime import datetime, timedelta
 from urllib.parse import quote_plus
-from cloakbrowser import launch_persistent_context_async
+from scrapers._browser import launch_persistent_context_async
 import pprint
 
 pp = pprint.PrettyPrinter(indent=2, sort_dicts=False)
