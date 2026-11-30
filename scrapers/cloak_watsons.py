@@ -54,7 +54,17 @@ CHECKPOINT_EVERY_PAGES    = 20
 # browser context) cuts total wall-clock time by roughly this factor.
 # Lower it if Watsons starts throwing CAPTCHAs/blocks; raise it if it
 # stays stable and you want it faster.
-DETAIL_CONCURRENCY = 5
+# 2026-11-30: lowered 5 -> 2 — with 5 tabs most pages were read before the
+# app had rendered them (44 of 54 rows came back without price/brand).
+DETAIL_CONCURRENCY = 2
+
+# A product page counts as loaded once one of these is on it (Watsons is an
+# Angular app: the HTML arrives first, the product data renders afterwards).
+DETAIL_READY_SELECTOR = (
+    "h1.product-name, div.product-name, div.display-price span.price, "
+    "div.extra-info-container .info .value"
+)
+DETAIL_READY_TIMEOUT_MS = 20_000
 
 # Detail pages only need each image's `src` URL (read from the DOM),
 # never the actual pixels — blocking the image requests skips a lot of
@@ -505,6 +515,19 @@ async def _read_tile_items(tiles) -> List[dict]:
     return items
 
 
+async def _dump_debug(page, label: str) -> None:
+    """Save the page's HTML + a screenshot to LOG_DIR so an empty / broken page
+    can be checked afterwards (blocked? CAPTCHA? genuinely empty? new layout?)."""
+    safe = re.sub(r"[^\w-]+", "_", label, flags=re.UNICODE).strip("_")[:60]
+    base = Path(LOG_DIR) / f"{datetime.now(TZ_THAI).strftime('%Y%m%d_%H%M%S')}_{safe}"
+    try:
+        base.with_suffix(".html").write_text(await page.content(), encoding="utf-8")
+        await page.screenshot(path=str(base.with_suffix(".png")))
+        print(f"   📸 Debug dump: {base}.{{html,png}}")
+    except Exception as e:
+        print(f"   ⚠️  Could not save debug dump: {e}")
+
+
 async def _collect_links_from_url(
     page,
     start_url: str,
@@ -560,6 +583,10 @@ async def _collect_links_from_url(
                     await asyncio.sleep(3)
         if not tiles_found:
             print(f"   ⚠️  No product tiles on page {pg} after retrying — stopping.")
+            if pg == 1:
+                # empty brand vs. block / CAPTCHA look the same from here — keep the evidence
+                tail = start_url.rstrip("/").rsplit("/", 1)[-1]
+                await _dump_debug(page, f"empty_listing_{tail}")
             break
 
         await asyncio.sleep(1.5)
@@ -625,7 +652,23 @@ async def _scrape_product_detail(page, url: str) -> Optional[dict]:
         print("      🌐 navigating…")
         await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
         await page.wait_for_selector("body", timeout=15_000)
-        await asyncio.sleep(1)
+
+        # Wait for the product data itself to render; reload once if it doesn't.
+        rendered = False
+        for attempt in range(2):
+            try:
+                await page.wait_for_selector(DETAIL_READY_SELECTOR, timeout=DETAIL_READY_TIMEOUT_MS)
+                rendered = True
+                break
+            except Exception:
+                if attempt == 0:
+                    print("      ⏳ product data not rendered yet — reloading once…")
+                    await page.reload(wait_until="domcontentloaded", timeout=60_000)
+        if not rendered:
+            print(f"      ❌ product data never rendered — will retry later: {url}")
+            await _dump_debug(page, "detail_not_rendered_" + url.rstrip("/").rsplit("/", 1)[-1][-40:])
+            return None
+        await asyncio.sleep(1)                     # let price / promo widgets settle
         print("      📄 page loaded, extracting fields…")
 
         # Dismiss cookie if it appears
@@ -751,6 +794,14 @@ async def _scrape_product_detail(page, url: str) -> Optional[dict]:
             for img in soup.select("div.product-details-container img")
             if img.get("src") and img.get("src").startswith("http")
         ]
+
+        # A row with no name, no price and no product code is a page that didn't
+        # really load — count it as failed so the brand is retried, instead of
+        # saving an empty row that marks the product "collected" forever.
+        if not (product_name_el or price_el or code_el):
+            print(f"      ❌ no name / price / product code on the page — will retry later: {url}")
+            await _dump_debug(page, "detail_empty_" + url.rstrip("/").rsplit("/", 1)[-1][-40:])
+            return None
 
         # Clean up duplicated ingredient text inside product_content_text
         if product_content_text and ingredients:
@@ -883,20 +934,43 @@ async def _scrape_details_concurrent(
     sem = asyncio.Semaphore(DETAIL_CONCURRENCY)
     tasks = [asyncio.create_task(_scrape_one_detail(context, it, sem)) for it in todo]
 
+    def _keep(url: str, row: dict) -> None:
+        if label:
+            row[label_key] = label
+        all_rows.append(row)
+        seen_urls.add(url)
+        if len(all_rows) % CHECKPOINT_EVERY_PRODUCTS == 0:
+            _save_checkpoint(all_rows, data_prefix, dedupe_cols, "auto")
+
     done = 0
+    failed: List[dict] = []
+    by_url = {it["product_url"]: it for it in todo}
     for coro in asyncio.as_completed(tasks):
         url, row = await coro
         done += 1
         if row:
-            if label:
-                row[label_key] = label
-            all_rows.append(row)
-            seen_urls.add(url)
+            _keep(url, row)
+            print(f"   ✅ [{done}/{len(todo)}] → {url}")
+        else:
+            failed.append(by_url[url])
+            print(f"   ❌ [{done}/{len(todo)}] → {url}")
 
-            if len(all_rows) % CHECKPOINT_EVERY_PRODUCTS == 0:
-                _save_checkpoint(all_rows, data_prefix, dedupe_cols, "auto")
-
-        print(f"   ✅ [{done}/{len(todo)}] → {url}")
+    # Second chance, one tab at a time and slower — most failures are pages
+    # that were still rendering, not pages that are really broken.
+    if failed:
+        print(f"   🔁 Retrying {len(failed)} failed product page(s) one at a time…")
+        one = asyncio.Semaphore(1)
+        still_failed = 0
+        for it in failed:
+            await _human_delay(2.0, 5.0)
+            url, row = await _scrape_one_detail(context, it, one)
+            if row:
+                _keep(url, row)
+                print(f"   ✅ retry ok → {url}")
+            else:
+                still_failed += 1
+        if still_failed:
+            print(f"   ⚠️  {still_failed} product page(s) still failed — left for the next run.")
 
 # ════════════════════════════════════════════════════════════════
 # Public API
