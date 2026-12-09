@@ -12,6 +12,9 @@
 | ไทย | Konvy | `scrapers/cloak_konvy.py` |
 | ไทย | MULTY Beauty (multybeauty.com) | `scrapers/cloak_multybeauty.py` |
 | ไทย | Lemon8 (โพสต์ใน feed บิวตี้ ฯลฯ) | `scrapers/cloak_lemon8.py` |
+| ไต้หวัน | PChome 24h (24h.pchome.com.tw) | `scrapers/cloak_pchome.py` |
+| UAE | Namshi (namshi.com) | `scrapers/cloak_namshi.py` |
+| ตุรกี | Trendyol (trendyol.com) | `scrapers/cloak_trendyol.py` |
 | จีน | Pinduoduo | `scrapers/cloak_pinduoduo.py` |
 | จีน | Taobao | `scrapers/cloak_taobao.py` |
 | UK | Superdrug | `scrapers/cloak_superdrug.py` |
@@ -66,6 +69,10 @@ python scrap_agent.py
 เลือก Auto (A) เพื่ออ่าน URL จากไฟล์ memory JSON หรือ Manual (M) เพื่อพิมพ์ URL
 เอง — รายละเอียด action ของแต่ละแพลตฟอร์มอยู่ใน docstring ด้านบนของ
 `scrap_agent.py`
+
+เมนูเลือกแพลตฟอร์มในโหมด Manual แบ่งเป็นโซน/ประเทศ (ไทย, จีน/ไต้หวัน, UK,
+ตะวันออกกลาง/ตุรกี, โซเชียล) เลขหน้าชื่อแพลตฟอร์มคงเดิมทุกครั้งแม้ย้ายโซน —
+เพิ่มแพลตฟอร์มใหม่ได้ที่ `PLATFORM_MENU` ใน `scrap_agent.py` ที่เดียว
 
 สคริปต์ batch:
 
@@ -155,5 +162,47 @@ python scripts/scrape_lemon8_search.py --keyword "..." --urls-file urls.txt
     `--no-replies` = ไม่เอาคำตอบกลับ, `--resume` = ต่อจาก checkpoint)
     · สแกนแบรนด์: `python -m scrapers.cloak_lemon8 --brands-file brand_master.xlsx --days 30 --max-brands 20`
     หรือ `--keywords "mistine|มิสทีน,srichand|ศรีจันทร์"`
+- PChome 24h / Namshi / Trendyol (เพิ่ม 2026-12): ไม่ต้อง login ไม่เปิดเบราว์เซอร์ (`requests` ธรรมดา
+  ผ่าน `scrapers/_plain_common.py`) — **อ่าน robots.txt ของเว็บก่อนทุกครั้งแล้วทำตาม** ถ้าอ่านไม่ได้จะไม่ดึงอะไร
+  ใช้ User-Agent แบบเปิดเผยตัว (`Mozilla/5.0 (compatible; ProductResearchBot/1.0)` แก้ได้ด้วย env
+  `SCRAPER_USER_AGENT`) · เจอ 403/429/หน้า challenge จะรอแล้วลองใหม่ และหยุด (เก็บข้อมูลที่ได้แล้ว) ถ้าเจอซ้ำ —
+  ไม่มีการหลบการบล็อก · ทั้งสามเว็บมีเฉพาะ Manual mode (ยังไม่ต่อ Auto/memory JSON) ·
+  ยังไม่ได้อ่านเงื่อนไขการใช้งาน (ToS) ของทั้งสามเว็บ — เช็กก่อนนำข้อมูลไปใช้เชิงพาณิชย์
+  (แหล่งข้อมูลภายนอกระบุว่า ToS ของ Trendyol ห้ามดึงข้อมูลอัตโนมัติโดยไม่ได้รับอนุญาต)
+  - PChome 24h: Manual → `13` — ค้นผ่าน search API สาธารณะของเว็บ (20 ชิ้น/หน้า สูงสุด 100 หน้า = 2,000 ชิ้นต่อคำค้น)
+    - action 1: คีย์เวิร์ด (ภาษาจีนได้ผลดีสุด เช่น `精華液`, `防曬`) เรียงตามยอดขาย / ความเกี่ยวข้อง / ราคา ·
+      action 2: ชื่อแบรนด์ — เว็บไม่มีตัวกรองแบรนด์ จึงค้นเป็นคีย์เวิร์ด และมีคอลัมน์ `title_mentions_target`
+      บอกว่าชื่อ/คำอธิบายสินค้ามีชื่อแบรนด์จริงไหม (ตัวกรองเอง) · คอลัมน์ `brand` ในผลค้นหาว่างเสมอ — ได้แบรนด์จาก action 3
+    - action 3: ชื่อ, แบรนด์, คำอธิบาย, ราคา, คะแนน, จำนวนรีวิว, สต็อก, รูป · action 4: เฉพาะรีวิวที่หน้าสินค้าแสดง
+      (**ไม่เกิน 10 ต่อสินค้า**)
+    - เว็บ**ไม่แสดงยอดขาย** — ใช้ `review_count` เป็นตัวแทนคร่าว ๆ ได้อย่างเดียว · host `ecapi` ถูก robots.txt ห้าม
+      จึงไม่ได้ใช้
+    - รันตรง ๆ: `python -m scrapers.cloak_pchome --keywords "精華液,防曬" --max 200 --detail 20 --reviews`
+      (`--brands`, `--sort best_seller|relevance|price_asc|price_desc`)
+  - Namshi: Manual → `14` (UAE `uae-en` เท่านั้นที่ตั้งใจรองรับ) — **ไม่มีค้นหาด้วยคีย์เวิร์ด** (robots.txt ห้าม `?q=`)
+    ใช้หมวดและแบรนด์เท่านั้น
+    - action 6: รหัสหมวด เช่น `women-beauty-skincare` หรือ URL — หน้ารายการหนึ่งให้ได้สูงสุด 500 ชิ้น (60/หน้า ×
+      9 หน้า) จึงเปิดหมวดย่อยต่อให้ (2 ระดับ สูงสุด 40 หน้ารายการต่อหมวด) สินค้าไหนอยู่หลายหมวดจะเก็บหมวดที่ลึกสุด ·
+      action 2: หน้าแบรนด์ เช่น `skin1004`, `men-beauty/clinique`
+    - ได้ราคา, คะแนน, จำนวนรีวิว และ "N+ sold recently" (`sold_recently_text` / `sold_recently_min` — เป็นตัวเลขกลม ๆ
+      ของช่วงหลัง ไม่ใช่ยอดขายสะสม; `_min` = ค่าต่ำสุดของ "N+") · action 3: แบรนด์, SKU, คำอธิบาย, สรุปคะแนน · ไม่มี action รีวิว
+    - **ยังไม่เคยทดสอบกับเว็บจริงด้วย `requests`** — จากเครื่องที่พัฒนา Namshi รับ connection แต่ไม่ตอบ HTTP
+      (robots.txt ก็ timeout ทั้ง Python และ curl) ทั้งที่เบราว์เซอร์เปิดได้ ตัวพาร์สทดสอบกับหน้าที่สร้างใหม่จากโครงสร้างจริง
+      ที่เห็นในเบราว์เซอร์ — ลองรันบนเครื่องคุณหนึ่งรอบ ถ้า timeout เหมือนกัน scraper จะหยุดเองโดยไม่ดึงอะไร
+    - รันตรง ๆ: `python -m scrapers.cloak_namshi --categories women-beauty-skincare --max 200 --detail 20`
+      (`--brands skin1004`, `--no-expand`, `--subcategories <code>` = แค่ดูรายชื่อหมวดย่อย)
+  - Trendyol: Manual → `15` — **ไม่มีค้นหาด้วยคีย์เวิร์ด** (robots.txt ห้าม `/sr` และ `?q=`) ใช้หน้าหมวดและหน้าแบรนด์ในหมวด
+    - เว็บเด้งไปหน้าเลือกประเทศ (`/en/select-country`) เมื่อเข้าจากไทย — scraper ส่งคุกกี้ที่หน้านั้นตั้งให้เองตอนเลือก
+      Türkiye (`storefrontId=1; countryCode=TR; language=tr`) ถ้าเว็บยังส่งไปหน้าเลือกประเทศ จะหยุดทันที
+    - action 6: preset `kozmetik` (ความงามทั้งหมด ~378,000 ชิ้น) / `cilt-bakimi` (สกินแคร์) หรือ slug/URL เช่น
+      `cilt-bakimi-x-c85` — 36 ชิ้น/หน้า ลำดับตามค่าเริ่มต้นของเว็บ (คอลัมน์ `rank`) **ควรตั้งจำนวนสูงสุด** ·
+      action 2: หน้าแบรนด์ในหมวด `…-x-b<id>-c<id>` (เปิดแบรนด์ในหน้าหมวดบนเว็บแล้วคัดลอกลิงก์มา)
+    - ยอดขายเป็นตัวเลข**ปัดหยาบ** มีหน่วยแบบตุรกี: `3000+`, `5B+` (B = bin = พัน), `105,1B`, `1M` — ไฟล์เก็บทั้งข้อความ
+      (`order_count_text`) และตัวเลขที่แปลงแล้ว (`order_count`, ค่าต่ำสุดเมื่อมี `+`) · หน้ารายการมี `order_count`
+      (จำนวนสั่งซื้อที่เว็บแสดงบนการ์ดสินค้า — ข้อมูลไม่ได้ระบุช่วงเวลาที่นับ) กับ `favorite_count` · หน้าสินค้า (action 3) เพิ่ม `order_count_3d` (3 วันล่าสุด),
+      `basket_count`, `page_view_count`, ผู้ขาย, บาร์โค้ด, หมวดเต็ม, คุณสมบัติสินค้า
+    - action 4: รีวิว 20 รายการแรกที่ฝังในหน้าสินค้า (ภาษาตุรกี) — **ไม่เกิน 20 ต่อสินค้า**
+    - รันตรง ๆ: `python -m scrapers.cloak_trendyol --categories cilt-bakimi --max 360 --detail 20 --reviews`
+  - เลือก `1,3,4` (PChome), `6,3` (Namshi) หรือ `6,3,4` (Trendyol) จะได้ไฟล์รวมใน `data/combined_output/`
 - `scrap_agent.py` ใช้ไฟล์ memory JSON ที่ `MEMORY_FILE` (แก้ path ได้ในไฟล์
   หรือพิมพ์ path ใหม่ตอนรัน)
