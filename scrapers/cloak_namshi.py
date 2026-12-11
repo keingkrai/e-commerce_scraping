@@ -277,21 +277,24 @@ def _listing_row(storefront: str, target: str, category_code: str, category_name
 # ════════════════════════════════════════════════════════════════
 # Listing
 # ════════════════════════════════════════════════════════════════
-async def _get_listing_page(storefront: str, code: str, page: int) -> Optional[dict]:
+async def _get_listing_page(storefront: str, code: str, page: int) -> Tuple[str, Optional[dict]]:
+    """("ok", parsed page) / ("missing", None) for a 404 / ("failed", None) when it could not be read."""
     resp = await _http().get(listing_url(storefront, code, page), f"{code} p{page}")
     if resp is None:
-        return None
+        return "failed", None
     if resp.status_code == 404:
         print(f"   ⚠️  {code}: page not found (wrong category / brand code?)")
-        return None
+        return "missing", None
     if resp.status_code != 200:
         print(f"   ⚠️  {code} p{page}: HTTP {resp.status_code}")
-        return None
+        return "failed", None
     parsed = parse_listing_page(resp.text)
     if not parsed["products"]:
         print(f"   ⚠️  {code} p{page}: no products found on the page")
         _out.dump_debug(f"no_products_{code}_{page}", resp.text)
-    return parsed
+        if parsed["meta"].get("totalCount") != 0:      # not simply an empty category
+            return "failed", None
+    return "ok", parsed
 
 
 async def fetch_subcategories(target: str, storefront: str = DEFAULT_STOREFRONT) -> List[Tuple[str, str]]:
@@ -300,19 +303,19 @@ async def fetch_subcategories(target: str, storefront: str = DEFAULT_STOREFRONT)
     if not resolved:
         return []
     sf, code = resolved
-    parsed = await _get_listing_page(sf, code, 1)
+    _, parsed = await _get_listing_page(sf, code, 1)
     return parsed["subcategories"] if parsed else []
 
 
 async def _collect_category(sf: str, code: str, target: str, max_products: Optional[int],
-                            children_out: list) -> List[dict]:
-    """Every page of one category / brand listing. Sub-category codes found on page 1 go to children_out."""
-    rows: List[dict] = []
+                            children_out: list, rows: List[dict]) -> bool:
+    """Every page of one category / brand listing, into `rows` (filled as it goes, so a stopped run keeps
+    them). Sub-category codes found on page 1 go to children_out. Returns False when a page could not be read."""
     page = 1
     while True:
-        parsed = await _get_listing_page(sf, code, page)
+        status, parsed = await _get_listing_page(sf, code, page)
         if parsed is None:
-            break
+            return status == "missing"
         if page == 1:
             children_out.extend(parsed["subcategories"])
         meta = parsed["meta"]
@@ -326,35 +329,47 @@ async def _collect_category(sf: str, code: str, target: str, max_products: Optio
               f"{len(parsed['products'])} item(s)  ({len(rows):,} so far, site says {meta.get('totalCount', '?')})")
         if (not parsed["products"] or page >= min(total_pages, MAX_PAGES_PER_TARGET)
                 or (max_products and len(rows) >= max_products)):
-            break
+            return True
         page += 1
-    return rows
+
+
+def _merge(best: Dict[str, dict], rows: List[dict]) -> None:
+    """Add `rows` to `best` (sku → row). The deepest category wins; the same category read again (a
+    resumed target) replaces the old row."""
+    for r in rows:
+        key = f"{r['storefront']}|{r['product_sku']}"
+        old = best.get(key)
+        if old is None or r["category_code"] == old["category_code"]:
+            best[key] = r
+        elif len(r["category_code"]) > len(old["category_code"]):
+            r["rank"] = old["rank"]              # keep the position in the first (broadest) listing
+            best[key] = r
 
 
 async def _crawl_target(sf: str, code: str, target: str, expand: bool, max_products: Optional[int],
-                        best: Dict[str, dict]) -> None:
-    """Collect `code` and (expand=True) its sub-categories into `best` (sku → row, deepest category wins)."""
+                        best: Dict[str, dict]) -> bool:
+    """Collect `code` and (expand=True) its sub-categories into `best`. Returns True when every page that
+    was asked for was read."""
     queue: List[Tuple[str, int]] = [(code, 0)]
-    visited = set()
+    visited, complete = set(), True
     while queue and len(visited) < MAX_CATEGORIES_PER_TARGET:
         cur, depth = queue.pop(0)
         if cur in visited:
             continue
         visited.add(cur)
         children: list = []
-        rows = await _collect_category(sf, cur, target, max_products, children)
-        for r in rows:
-            key = f"{r['storefront']}|{r['product_sku']}"
-            old = best.get(key)
-            if old is None or len(r["category_code"]) > len(old["category_code"]):
-                if old is not None:
-                    r["rank"] = old["rank"]          # keep the position in the first (broadest) listing
-                best[key] = r
+        rows: List[dict] = []
+        try:
+            read_all = await _collect_category(sf, cur, target, max_products, children, rows)
+        finally:                                  # keeps the rows even when the run stops in this category
+            _merge(best, rows)
+        complete = complete and read_all
         if expand and depth < EXPAND_DEPTH:
             for child_code, child_name in children:
                 # only categories BELOW the current one (the carousel also lists its parents)
                 if child_code and child_code.startswith(cur.rstrip("/").split("/")[-1] + "-") and child_code not in visited:
                     queue.append((child_code, depth + 1))
+    return complete
 
 
 async def _run_listing(targets: List[str], final_prefix: str, title: str, storefront: str, expand: bool,
@@ -387,8 +402,10 @@ async def _run_listing(targets: List[str], final_prefix: str, title: str, storef
     try:
         for i, (sf, code) in enumerate(todo, 1):
             print(f"\n📂 [{i}/{len(todo)}] {sf}/{code}")
-            await _crawl_target(sf, code, f"{sf}/{code}", expand, max_products, best)
-            _out.mark_done(prefix, f"{sf}/{code}")
+            if await _crawl_target(sf, code, f"{sf}/{code}", expand, max_products, best):
+                _out.mark_done(prefix, f"{sf}/{code}")
+            else:
+                print(f"   ⚠️  {code} is not finished — it will be read again if you resume")
             _out.save_checkpoint(list(best.values()), prefix, LISTING_DEDUPE_COLS, f"after {code}")
     except RunStopped as e:
         print(f"\n🛑 Stopped: {e}")

@@ -263,27 +263,29 @@ async def _fetch_page(url: str, what: str):
     return resp
 
 
-async def _collect_listing(slug: str, base_url: str, target: str, max_products: Optional[int]) -> List[dict]:
-    rows: List[dict] = []
+async def _collect_listing(slug: str, base_url: str, target: str, max_products: Optional[int],
+                           rows: List[dict]) -> bool:
+    """Read the pages of one listing into `rows` (filled as it goes, so a stopped run keeps them).
+    Returns False when a page could not be read — the listing is then not finished."""
     page = 1
     while page <= MAX_PAGES_PER_TARGET:
         url = base_url + (f"?pi={page}" if page > 1 else "")
         resp = await _fetch_page(url, f"{slug} p{page}")
         if resp is None:
-            break
+            return False
         if resp.status_code == 404:
             print(f"   ℹ️  {slug} p{page}: no such page — the listing ends here" if page > 1
                   else f"   ⚠️  {slug}: page not found (wrong category slug?)")
             break
         if resp.status_code != 200:
             print(f"   ⚠️  {slug} p{page}: HTTP {resp.status_code}")
-            break
+            return False
         data = parse_listing_page(resp.text)
         products = (data or {}).get("products") or []
         if data is None:
             print(f"   ⚠️  {slug} p{page}: no listing data on the page")
             _out.dump_debug(f"no_listing_{slug}_{page}", resp.text)
-            break
+            return False
         if not products:
             print(f"   ℹ️  {slug} p{page}: no products — the listing ends here")
             break
@@ -300,7 +302,7 @@ async def _collect_listing(slug: str, base_url: str, target: str, max_products: 
         if max_products and len(rows) >= max_products:
             break
         page += 1
-    return rows
+    return True
 
 
 async def _run_listing(targets: List[str], final_prefix: str, title: str, max_products: Optional[int],
@@ -332,8 +334,18 @@ async def _run_listing(targets: List[str], final_prefix: str, title: str, max_pr
     try:
         for i, (slug, url) in enumerate(todo, 1):
             print(f"\n📂 [{i}/{len(todo)}] {slug}")
-            all_rows.extend(await _collect_listing(slug, url, slug, max_products))
-            _out.mark_done(prefix, slug)
+            rows: List[dict] = []
+            complete = False
+            try:
+                complete = await _collect_listing(slug, url, slug, max_products, rows)
+            finally:                    # keeps the rows even when the run stops inside this listing
+                if complete:            # a full re-read replaces what a cut-short run had left
+                    all_rows = [r for r in all_rows if r.get("target") != slug]
+                all_rows.extend(rows)
+            if complete:
+                _out.mark_done(prefix, slug)
+            else:
+                print(f"   ⚠️  {slug} is not finished — it will be read again if you resume")
             _out.save_checkpoint(all_rows, prefix, LISTING_DEDUPE_COLS, f"after {slug}")
     except RunStopped as e:
         print(f"\n🛑 Stopped: {e}")

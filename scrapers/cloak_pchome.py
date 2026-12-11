@@ -175,9 +175,10 @@ def _listing_row(target: str, sort_key: str, rank: int, page: int, total_rows, p
 # ════════════════════════════════════════════════════════════════
 # Listing (search API)
 # ════════════════════════════════════════════════════════════════
-async def _collect_search(keyword: str, sort_key: str, max_products: Optional[int]) -> List[dict]:
+async def _collect_search(keyword: str, sort_key: str, max_products: Optional[int], rows: List[dict]) -> bool:
+    """Read the search pages of `keyword` into `rows` (filled as it goes, so a stopped run keeps them).
+    Returns False when a page could not be read — the keyword is then not finished."""
     api_sort = SORTS[sort_key][0]
-    rows: List[dict] = []
     page = 1
     while True:
         resp = await _http().get(SEARCH_API, f"search '{keyword}' p{page}",
@@ -185,13 +186,13 @@ async def _collect_search(keyword: str, sort_key: str, max_products: Optional[in
         if resp is None or resp.status_code != 200:
             if resp is not None:
                 print(f"   ⚠️  search '{keyword}' p{page}: HTTP {resp.status_code}")
-            break
+            return False
         try:
             data = resp.json()
         except ValueError:
             print(f"   ⚠️  search '{keyword}' p{page}: answer is not JSON")
             _out.dump_debug(f"not_json_search_{keyword}_{page}", resp.text)
-            break
+            return False
         prods = data.get("prods") or []
         total_rows, total_pages = data.get("totalRows"), int(data.get("totalPage") or 0)
         for p in prods:
@@ -202,9 +203,8 @@ async def _collect_search(keyword: str, sort_key: str, max_products: Optional[in
               f"{len(prods)} item(s)  ({len(rows):,} so far, site says {total_rows:,} match)"
               if isinstance(total_rows, int) else f"   📄 '{keyword}' page {page}: {len(prods)} item(s)")
         if not prods or page >= min(total_pages, MAX_PAGES) or (max_products and len(rows) >= max_products):
-            break
+            return True
         page += 1
-    return rows
 
 
 async def _run_listing(targets: List[str], final_prefix: str, title: str, sort_key: str,
@@ -234,9 +234,18 @@ async def _run_listing(targets: List[str], final_prefix: str, title: str, sort_k
     try:
         for i, target in enumerate(todo, 1):
             print(f"\n🔎 [{i}/{len(todo)}] {target}")
-            rows = await _collect_search(target, sort_key, max_products)
-            all_rows.extend(rows)
-            _out.mark_done(prefix, target)
+            rows: List[dict] = []
+            complete = False
+            try:
+                complete = await _collect_search(target, sort_key, max_products, rows)
+            finally:                    # keeps the rows even when the run stops inside this target
+                if complete:            # a full re-read replaces what a cut-short run had left
+                    all_rows = [r for r in all_rows if r.get("target") != target]
+                all_rows.extend(rows)
+            if complete:
+                _out.mark_done(prefix, target)
+            else:
+                print(f"   ⚠️  '{target}' is not finished — it will be read again if you resume")
             _out.save_checkpoint(all_rows, prefix, LISTING_DEDUPE_COLS, f"after {target}")
     except RunStopped as e:
         print(f"\n🛑 Stopped: {e}")
