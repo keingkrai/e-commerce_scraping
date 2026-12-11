@@ -54,6 +54,10 @@ Supported platforms  (from the JSON memory file):
                                   categories (6). Trendyol: brand-category pages (2), details (3),
                                   reviews (4, ≤20 per product), categories (6). Namshi and Trendyol
                                   have no keyword search (their robots.txt disallows it)
+  • Noon (UAE, manual mode only): plain HTTP like the three above; brands (2),
+                                  details (3), reviews (4, ≤5 per product),
+                                  categories (6). No keyword search (robots.txt)
+                                  and no sales figures
 
 STEPS IN THE PIPELINE
 ──────────────────────
@@ -108,6 +112,7 @@ from scrapers import cloak_lemon8         as lemon8
 from scrapers import cloak_pchome         as pchome
 from scrapers import cloak_namshi         as namshi
 from scrapers import cloak_trendyol       as trendyol
+from scrapers import cloak_noon           as noon
 
 # ════════════════════════════════════════════════════════════════════════════════
 # Config
@@ -190,11 +195,13 @@ STEPS = {
             "      Namshi: brand pages, e.g. skin1004 or men-beauty/clinique, or a namshi.com URL —\n"
             "                 price, rating, 'N+ sold recently', 500 products max per page\n"
             "      Trendyol: brand-in-category pages (…-x-b<id>-c<id>, copied from the site)\n"
-            "                 — price, rating, orders ('3000+'), best-seller rank"
+            "                 — price, rating, orders ('3000+'), best-seller rank\n"
+            "      Noon: brand codes like cerave / skin1004, or brand page URLs — price,\n"
+            "                 rating, category best-seller rank; up to 2,500 per brand"
         ),
         "emoji": "🛍️",
         "platforms": ["shopee", "lazada", "watsons", "pinduoduo", "superdrug", "multybeauty",
-                      "pchome", "namshi", "trendyol"],
+                      "pchome", "namshi", "trendyol", "noon"],
     },
     3: {
         "name": "Collect Product Details",
@@ -215,11 +222,12 @@ STEPS = {
             "      PChome 24h: brand, description, specs, rating, review count, stock, images\n"
             "      Namshi: brand, SKU, price, rating summary, 'N+ sold recently', description\n"
             "      Trendyol: seller, barcode, rating + review count, orders in the last 3 days,\n"
-            "              baskets / favourites / page views (rounded), category path, attributes"
+            "              baskets / favourites / page views (rounded), category path, attributes\n"
+            "      Noon: sellers and their ratings, specifications, description, images"
         ),
         "emoji": "📝",
         "platforms": ["shopee", "lazada", "konvy", "pinduoduo", "taobao", "superdrug", "tesco", "amazon_uk",
-                      "multybeauty", "lemon8", "pchome", "namshi", "trendyol"],
+                      "multybeauty", "lemon8", "pchome", "namshi", "trendyol", "noon"],
     },
     4: {
         "name": "Collect Reviews — With Comments",
@@ -238,11 +246,12 @@ STEPS = {
             "              the post's author answered) — 2 per call, capped per post;\n"
             "              after action 3, posts with 0 comments are skipped\n"
             "      PChome 24h: the reviews on the product page (at most 10 per product)\n"
-            "      Trendyol: the first reviews in the product page's data (at most 20, Turkish)"
+            "      Trendyol: the first reviews in the product page's data (at most 20, Turkish)\n"
+            "      Noon: the reviews on the product page (at most 5 per product)"
         ),
         "emoji": "💬",
         "platforms": ["shopee", "lazada", "watsons", "konvy", "pinduoduo", "superdrug", "tesco", "amazon_uk",
-                      "multybeauty", "lemon8", "pchome", "trendyol"],
+                      "multybeauty", "lemon8", "pchome", "trendyol", "noon"],
     },
     5: {
         "name": "Collect Reviews — By Stars",
@@ -266,10 +275,12 @@ STEPS = {
             "      Namshi: category codes like women-beauty-skincare (or URLs) — each page\n"
             "                 holds 500 products at most, so sub-categories are followed too\n"
             "      Trendyol: presets kozmetik / cilt-bakimi, slugs like cilt-bakimi-x-c85, or\n"
-            "                 category URLs — 36 per page, set a product limit (huge categories)"
+            "                 category URLs — 36 per page, set a product limit (huge categories)\n"
+            "      Noon: presets skincare / makeup / …, category paths or URLs — 50 per page,\n"
+            "                 2,500 per listing, so sub-categories of bigger ones are read too"
         ),
         "emoji": "📂",
-        "platforms": ["pinduoduo", "amazon_uk", "multybeauty", "lemon8", "namshi", "trendyol"],
+        "platforms": ["pinduoduo", "amazon_uk", "multybeauty", "lemon8", "namshi", "trendyol", "noon"],
     },
     7: {
         "name": "Collect Top Ads",
@@ -1202,6 +1213,7 @@ PLATFORM_MENU: List[Tuple[str, List[Tuple[int, str, str, str]]]] = [
     ("MIDDLE EAST & TURKEY  (AE / TR)", [
         (14, "namshi",        "Namshi 🟫",        "UAE, namshi.com — categories / brands, no search"),
         (15, "trendyol",      "Trendyol 🟠",      "TR, trendyol.com — categories / brand pages, no search"),
+        (16, "noon",          "Noon 🟡",          "UAE, noon.com — categories / brands, no search"),
     ]),
     ("SOCIAL / TRENDS  (country is chosen inside, default TH)", [
         (10, "tiktok_topads", "TikTok Top Ads / Hashtags / Videos 🎵", "run action 0 once first"),
@@ -1606,6 +1618,21 @@ async def run_manual_pipeline() -> None:
                 collected_df = await trendyol.run_brand_products(
                     targets, max_products_per_target=limit or None, resume=resume)
                 df_shop = collected_df
+            elif platform == "noon":
+                print("\nNoon: brand codes (cerave, skin1004, la_roche_posay) or brand page URLs. For one")
+                print("department only use category-path/brand, e.g. beauty/skin-care-16813/cerave")
+                print("(search is not used — robots.txt disallows it).")
+                targets = get_list_input("Brand(s) / brand URL(s):")
+                if not targets:
+                    print("❌ No brands provided. Skipping.")
+                    continue
+                limit = _ask_int("Max products per brand (0 = all, up to 2,500)", 0, 0, 2500)
+                if not context_label:
+                    context_label = _label_from_targets(targets)
+                resume = _ask_resume(noon, "Noon", "listing")
+                collected_df = await noon.run_brand_products(
+                    targets, max_products_per_target=limit or None, resume=resume)
+                df_shop = collected_df
             else:
                 shop_urls = get_list_input("Enter shop URL(s):")
                 if not shop_urls:
@@ -1723,6 +1750,21 @@ async def run_manual_pipeline() -> None:
                 context_label = _label_from_targets(categories)
             resume = _ask_resume(trendyol, "Trendyol", "listing")
             collected_df = await trendyol.run_category_products(
+                categories, max_products_per_target=limit or None, resume=resume)
+            df_shop = collected_df
+
+        # ── Action 6 : Category Products (Noon) ───────────────────────────────
+        elif action == 6 and platform == "noon":
+            print(f"\nNoon categories — presets: {', '.join(noon.CATEGORY_PRESETS)}  (beauty = the whole")
+            print("department), or the path after /uae-en/ (beauty/skin-care-16813/moisturizers) or a URL.")
+            print("One listing shows 2,500 products at most, so sub-categories of bigger ones are read too —")
+            print("set a limit unless you want a long run (~5 s per 50 products). No sales figures here.")
+            categories = get_list_input("Category preset(s) / path(s) / URL(s) [Enter = skincare]:") or ["skincare"]
+            limit = _ask_int("Max products per category (0 = all)", 500, 0, 1000000)
+            if not context_label:
+                context_label = _label_from_targets(categories)
+            resume = _ask_resume(noon, "Noon", "listing")
+            collected_df = await noon.run_category_products(
                 categories, max_products_per_target=limit or None, resume=resume)
             df_shop = collected_df
 
@@ -1990,11 +2032,12 @@ async def run_manual_pipeline() -> None:
                     )
                     if collected_df is None or collected_df.empty:
                         collected_df = df_detail
-                elif platform in ("pchome", "namshi", "trendyol"):
+                elif platform in ("pchome", "namshi", "trendyol", "noon"):
                     scraper, site, seconds = {
                         "pchome": (pchome, "PChome", 2.5),
                         "namshi": (namshi, "Namshi", 4.0),
                         "trendyol": (trendyol, "Trendyol", 4.5),
+                        "noon": (noon, "Noon", 4.5),
                     }[platform]
                     has_df = (collected_df is not None and not collected_df.empty
                               and "product_url" in collected_df.columns)
@@ -2061,16 +2104,20 @@ async def run_manual_pipeline() -> None:
                         product_urls=None if has_df else product_urls,
                         df_product=source_df if has_df else None, resume=resume,
                     )
-                elif platform in ("pchome", "trendyol"):
-                    # Only the reviews carried by each product page (PChome ≤ 10, Trendyol ≤ 20).
-                    # A listing / detail file has the rating or review count, so unrated
-                    # products are skipped without a call.
-                    scraper, site = (pchome, "PChome") if platform == "pchome" else (trendyol, "Trendyol")
+                elif platform in ("pchome", "trendyol", "noon"):
+                    # Only the reviews carried by each product page (PChome ≤ 10, Trendyol ≤ 20,
+                    # Noon ≤ 5). A listing / detail file has the rating or review count, so
+                    # unrated products are skipped without a call.
+                    scraper, site, seconds = {
+                        "pchome": (pchome, "PChome", 2.5),
+                        "trendyol": (trendyol, "Trendyol", 4.5),
+                        "noon": (noon, "Noon", 4.5),
+                    }[platform]
                     source_df = (collected_df if collected_df is not None and not collected_df.empty
                                  else df_detail)
                     has_df = source_df is not None and not source_df.empty
                     if has_df:
-                        source_df = _ask_detail_count(source_df, site, 2.5 if platform == "pchome" else 4.5)
+                        source_df = _ask_detail_count(source_df, site, seconds)
                     resume = _ask_resume(scraper, site, "review")
                     df_review = await scraper.run_product_reviews(
                         product_urls=None if has_df else product_urls,

@@ -14,6 +14,7 @@
 | ไทย | Lemon8 (โพสต์ใน feed บิวตี้ ฯลฯ) | `scrapers/cloak_lemon8.py` |
 | ไต้หวัน | PChome 24h (24h.pchome.com.tw) | `scrapers/cloak_pchome.py` |
 | UAE | Namshi (namshi.com) | `scrapers/cloak_namshi.py` |
+| UAE | Noon (noon.com) | `scrapers/cloak_noon.py` |
 | ตุรกี | Trendyol (trendyol.com) | `scrapers/cloak_trendyol.py` |
 | จีน | Pinduoduo | `scrapers/cloak_pinduoduo.py` |
 | จีน | Taobao | `scrapers/cloak_taobao.py` |
@@ -204,5 +205,19 @@ python scripts/scrape_lemon8_search.py --keyword "..." --urls-file urls.txt
     - action 4: รีวิว 20 รายการแรกที่ฝังในหน้าสินค้า (ภาษาตุรกี) — **ไม่เกิน 20 ต่อสินค้า**
     - รันตรง ๆ: `python -m scrapers.cloak_trendyol --categories cilt-bakimi --max 360 --detail 20 --reviews`
   - เลือก `1,3,4` (PChome), `6,3` (Namshi) หรือ `6,3,4` (Trendyol) จะได้ไฟล์รวมใน `data/combined_output/`
+- Noon (เพิ่ม 2026-12): ใช้โครง `requests` + robots.txt แบบเดียวกับสามเว็บข้างบน · Manual → `16` (ตั้งใจรองรับ
+  `uae-en`) · **ไม่มีค้นหาด้วยคีย์เวิร์ด** (robots.txt ห้ามหน้า search) · ยังไม่ได้อ่านเงื่อนไขการใช้งานฉบับเต็ม
+  - **ยังรันกับเว็บจริงด้วย `requests` ไม่ได้** — ณ 2026-12-11 จากเครื่องที่พัฒนา noon.com ไม่ตอบสคริปต์เลย
+    (robots.txt ก็ timeout) ทั้งที่เบราว์เซอร์ปกติเปิดได้ scraper จะหยุดเองโดยไม่ดึงอะไร และไม่มีการหลบการบล็อก ·
+    ตัวอ่านข้อมูลทดสอบกับชิ้นส่วนจากหน้าจริง (ตัดข้อความยาวให้สั้น) เท่านั้น
+  - action 6: preset `beauty` / `skincare` / `makeup` / `haircare` / `fragrance` / `personal-care`, path หมวด หรือ URL ·
+    action 2: รหัสแบรนด์ เช่น `cerave`, `skin1004`, `la_roche_posay` (เฉพาะแผนก: `beauty/skin-care-16813/cerave`)
+  - 50 ชิ้น/หน้า สูงสุด 2,500 ต่อหน้ารายการ — หมวดที่ใหญ่กว่านั้นจะอ่านหมวดย่อยต่อให้ จำนวนสูงสุดที่ตั้งนับรวมทั้งเป้าหมาย
+  - ได้ราคา, ส่วนลด, คะแนน, จำนวนรีวิว, อันดับขายดีในหมวด (`best_seller_rank` เช่น `#1 in Face Moisturizers`),
+    ผู้ขาย + คะแนนผู้ขาย · action 3 เพิ่มสเปก, คำอธิบาย, ผู้ขายรายอื่น, รูป · action 4 ได้**ไม่เกิน 5 รีวิวต่อสินค้า**
+    (ไม่เก็บชื่อผู้รีวิว)
+  - เว็บ**ไม่แสดงยอดขาย** — มีแค่อันดับขายดีกับลำดับ popularity (`rank`) · `stock_shown` เว็บแสดงสูงสุด 10
+  - รันตรง ๆ: `python -m scrapers.cloak_noon --categories skincare --max 500 --detail 20 --reviews 20`
+    (`--brands cerave,skin1004`, `--no-expand`, `--subcategories skincare`)
 - `scrap_agent.py` ใช้ไฟล์ memory JSON ที่ `MEMORY_FILE` (แก้ path ได้ในไฟล์
   หรือพิมพ์ path ใหม่ตอนรัน)
