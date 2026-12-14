@@ -2,8 +2,10 @@
 cloak_namshi.py
 ────────────────────────────────────────────────────────────────
 Namshi (www.namshi.com — GCC fashion + beauty retailer, owned by noon) scraper:
-category / brand listings and product details. No login, no browser window:
-plain `requests` (see _plain_common.py — robots.txt is read first and obeyed).
+category / brand listings and product details. No login. Pages are loaded in a real Chrome / Edge
+window driven by Playwright (BrowserClient in _plain_common.py — the site does not answer scripts, see
+"Test status"); `--plain` / set_client_mode("plain") switches to plain `requests`. In both cases
+robots.txt is read first and obeyed.
 
 Confirmed on the live site (survey 2026-12-09; page structure re-checked the
 same day in a browser):
@@ -15,9 +17,13 @@ same day in a browser):
       - "searchMeta":{currentPage,pageSize:60,totalCount,totalPages}
       - "pills":{category, categoryCarousel:[{name, code, isParent}]}  (sub-categories)
     plus JSON-LD (ItemList, BreadcrumbList). Paging is `?page=N`.
-  • One listing is capped at 500 products (9 pages). To go deeper the scraper
-    follows the page's own sub-category carousel (expand=True) and keeps the
-    deepest category for each product.
+  • How deep a listing goes (re-checked in a browser 2026-12-14): `?page=N` works up to
+    page 166 (60 per page ≈ 10,000 products) — the "500 products" of the first survey
+    was only the JSON-LD ItemList. A listing with more than that (searchMeta.totalCount
+    > totalPages × 60, e.g. women-clothing = 159,089) still shows only its first ~10,000.
+    The category / brand modes below stay at 9 pages (MAX_PAGES_PER_TARGET) and follow
+    the page's own sub-category carousel (expand=True), keeping the deepest category for
+    each product; the whole-site mode (run_whole_site) reads all the pages.
   • A listing product has: parentSku, sku, uri, title, brand, brandCode, normalPrice,
     salePrice, discountPercent, dealCode, imageKeys, maxQty, badges, tags,
     reviewSummary {ratingAvg, ratingCount, ratingDistribution}, promise (delivery).
@@ -32,12 +38,20 @@ discount_percent= / arrival_date= / nms_colour= / nms_occasion= / size_group=, a
 default "python-requests" agent by name; this module sends its own descriptive
 User-Agent instead (see _plain_common.DEFAULT_USER_AGENT).
 
-Test status (2026-12-09): the parsers are tested offline against pages rebuilt from what was
-captured in a browser that day. A live plain-HTTP run could NOT be completed from the developer's
-PC — Namshi accepted the connection but never answered an HTTP request from Python or curl (even
-robots.txt timed out), while a normal browser worked. With robots.txt unreadable this module
-fetches nothing and stops ("can't read … robots.txt"). If that happens on your network too, try
-again later; nothing here works around it. Please run it once on your PC and report what you see.
+Test status: the parsers are tested offline against pages rebuilt from what was captured in a
+person's browser. A live run from the developer's PC does NOT get far (checked 2026-12-14):
+  • plain HTTP — Namshi's front end accepts the TLS connection and then never answers a request from
+    Python, curl or PowerShell (even robots.txt hangs ~19 s, then the connection is reset);
+  • Playwright driving the installed Chrome unmodified, visible window (the default here) — robots.txt
+    and the first listing page load fine (200, 1.5 MB, parsed: 60 products, 11 sub-categories, 222
+    brands), then every further load fails with net::ERR_HTTP2_PROTOCOL_ERROR, on any path, also after
+    waiting 90 s; headless Chrome is refused from the first request;
+  • a real person's browser (the app's built-in one) reads the pages up to page 166 without trouble.
+So the site tells automated clients — scripts and automated browsers alike — from people, and this
+module does not disguise the automation (no stealth patches, no changed User-Agent / headers, no fresh
+session per page), so a long run cannot get through from there. The run stops after a few unanswered
+pages in a row and keeps what it has. Where the site does answer (another network, or if its policy
+changes) everything below works as written; the offline tests cover the logic.
 
 Not done on purpose:
   • Keyword search (robots.txt), reviews (only the rating summary is on the page),
@@ -45,25 +59,44 @@ Not done on purpose:
   • Nothing tries to get around a block: on 403 / 429 / a challenge the run waits,
     retries, and stops (saving what it has) if blocks repeat.
 
+Whole-site mode (run_whole_site) — every product of one storefront, from public listing pages only:
+  1. Start from the department categories (SITE_SEEDS), read page 1 of each listing.
+  2. A listing the site lets us read completely (≤ ~10,000 products) is read page by page.
+     A bigger one is split: into its own sub-categories (the page's carousel), or — a leaf
+     that is still too big — into the page's brand filter ("<category>/<brand>/", the same
+     path form the site's own menus link to; the brand counts add up to the listing's total).
+  3. Optional brand check: the brand index (/uae-en/brands/, ~1,600 brands) is read, and any
+     brand whose page shows more products than were collected is read too — this closes gaps
+     left by sub-categories that do not add up to their parent.
+  Rows are appended to a CSV listing by listing (a stop or a crash loses nothing), finished
+  listings are noted in a side file so a run can be resumed, and a coverage file says what
+  each listing was (read / split / capped / failed). It is huge — see the notes at run_whole_site.
+
 Public entry-points:
   run_category_products(targets)          →  pd.DataFrame  listing rows ("women-beauty-skincare", URLs)
   run_brand_products(targets)             →  pd.DataFrame  listing rows ("skin1004", "men-beauty/clinique", URLs)
+  run_whole_site(...)                     →  pd.DataFrame  listing rows of the whole storefront
   run_product_detail(product_urls | df)   →  pd.DataFrame  detail rows
   fetch_subcategories(target)             →  list of (code, name) the page offers
-  checkpoint_summary(kind)                →  what a checkpoint holds ("listing" / "detail")
+  checkpoint_summary(kind)                →  what a checkpoint holds ("listing" / "detail" / "site")
 """
 
 import asyncio
+import functools
+import html as html_lib
 import json
+import os
 import re
+from collections import Counter
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 import pandas as pd
 
 from scrapers._plain_common import (
-    Outputs, PlainClient, RunStopped, collected_at, extract_ld_json, json_after,
-    next_flight_text, scraped_date, to_number, where,
+    BrowserClient, Outputs, PlainClient, RunStopped, collected_at, extract_ld_json, json_after, make_timestamp,
+    next_flight_text, sanitize_for_excel, scraped_date, to_number, where, write_xlsx_parts,
 )
 
 # ════════════════════════════════════════════════════════════════
@@ -80,7 +113,8 @@ STOREFRONTS = {
 }
 
 PAGE_SIZE = 60
-MAX_PAGES_PER_TARGET = 9          # 500 products max per listing ≈ 9 pages
+MAX_PAGES_PER_TARGET = 9          # category / brand modes: 500 products per listing ≈ 9 pages (kept on
+                                  # purpose; the site itself goes to page 166 — see SITE_MAX_PAGES)
 EXPAND_DEPTH = 2                  # how many levels of sub-categories to follow
 MAX_CATEGORIES_PER_TARGET = 40    # safety cap on the sub-category crawl
 DEFAULT_MAX_PRODUCTS_PER_TARGET = None   # None = everything the listing gives
@@ -96,24 +130,82 @@ DETAIL_DEDUPE_COLS  = ["product_url"]
 _CHECKPOINT_FILES = {
     "listing": "temp_namshi_listing",
     "detail":  "temp_namshi_detail",
+    "site":    "temp_namshi_site",
+    "site_coverage": "temp_namshi_site_coverage",
 }
+
+# ── whole-site mode ──────────────────────────────────────────────
+# Department listings the crawl starts from (all checked in a browser 2026-12-14 to be listing
+# pages with products and a sub-category carousel; "women" / "men" alone are only landing pages).
+SITE_SEEDS = [
+    "women-clothing", "women-shoes", "women-bags", "women-accessories", "women-beauty",
+    "women-sports_and_fitness",
+    "men-clothing", "men-shoes", "men-bags", "men-accessories", "men-beauty",
+    "men-sports_and_fitness",
+    "kids", "home_and_lifestyle",
+]
+SITE_MAX_PAGES = 170              # the site's last readable page is 166 (≈ 10,000 products)
+SITE_MAX_UNITS = 20000            # safety stop on the number of listings one run opens
+SITE_MAX_DEPTH = 8                # safety stop on how deep the splits go
+SITE_GAP_MIN = 5                  # brand check: a brand is read again when the site shows more than
+SITE_GAP_PCT = 0.03               #   (collected + max(SITE_GAP_MIN, SITE_GAP_PCT × site total)) products
+SITE_XLSX_ROWS = 100_000          # rows per .xlsx part of the final file (the .csv holds everything)
 
 _out = Outputs("namshi", text_cols=["product_sku", "variant_sku"])
 _client: Optional[PlainClient] = None
+
+# How pages are fetched. Namshi's front end does not answer scripts (curl / requests / PowerShell all hang from the
+# developer's PC, checked 2026-12-14) but does answer a real browser, so by default every page is loaded in a real
+# Chrome / Edge window through Playwright (BrowserClient). "plain" = the old requests client (works only where the
+# site answers it). Set with set_client_mode(), the --plain flag, or the NAMSHI_CLIENT=plain environment variable.
+# The window must be visible: a headless Chrome is refused (net::ERR_HTTP2_PROTOCOL_ERROR on robots.txt, checked
+# 2026-12-14) and this module does not try to make a headless browser look like a normal one.
+CLIENT_MODE = "plain" if os.environ.get("NAMSHI_CLIENT", "").strip().lower() == "plain" else "browser"
 
 _SKU_RE = re.compile(r"/([A-Za-z0-9]{8,})/p/?$")
 _TITLE_TAIL_RE = re.compile(r"\s*\|\s*Best Price.*$", re.I)
 
 
+def set_client_mode(mode: str = "browser") -> None:
+    """'browser' (default: a real, visible Chrome / Edge window via Playwright) or 'plain' (requests).
+    Call before a run; a client already in use is dropped."""
+    global CLIENT_MODE, _client
+    CLIENT_MODE = "plain" if str(mode).lower() == "plain" else "browser"
+    _client = None
+
+
 def _http() -> PlainClient:
     global _client
     if _client is None:
-        _client = PlainClient(_out, delay=REQUEST_DELAY)
+        if CLIENT_MODE == "browser":
+            _client = BrowserClient(_out, delay=REQUEST_DELAY)
+        else:
+            _client = PlainClient(_out, delay=REQUEST_DELAY)
     return _client
 
 
+async def _close_http() -> None:
+    """Close the browser window (if one is open) — it starts again by itself on the next request."""
+    close = getattr(_client, "aclose", None)
+    if close is not None:
+        await close()
+
+
+def _closes_browser(fn):
+    """A public run function closes the browser window when it ends, however it ends."""
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await fn(*args, **kwargs)
+        finally:
+            await _close_http()
+    return wrapper
+
+
 def checkpoint_summary(kind: str) -> Optional[dict]:
-    """What the 'listing' / 'detail' checkpoint holds, so a caller can offer to resume."""
+    """What the 'listing' / 'detail' / 'site' checkpoint holds, so a caller can offer to resume."""
+    if kind == "site":
+        return site_checkpoint_summary()
     return _out.checkpoint_summary(_CHECKPOINT_FILES[kind], key_col="product_url")
 
 
@@ -189,23 +281,57 @@ def _breadcrumb_names(ld: List[dict]) -> List[str]:
     return [n for n in names if n]
 
 
+def _brand_facet(flight: str, pills: dict) -> List[Tuple[str, str, int]]:
+    """[(brand code, name, products)] of the page's brand filter. It lists every brand of the listing and
+    the counts add up to searchMeta.totalCount (checked 2026-12-14 on dresses: 392 brands, 27,859)."""
+    filters = json_after(flight, '"nav":{"filters":')
+    if not isinstance(filters, list):
+        filters = pills.get("topFilters") or []
+    for f in filters:
+        if isinstance(f, dict) and f.get("code") == "brand_code":
+            return [(str(d["code"]), str(d.get("name") or ""), int(to_number(d.get("count")) or 0))
+                    for d in (f.get("data") or []) if isinstance(d, dict) and d.get("code")]
+    return []
+
+
 def parse_listing_page(html: str) -> dict:
     """Listing HTML → {'products': [productBox dicts], 'meta': searchMeta, 'subcategories': [(code, name)],
-    'category_name': str, 'breadcrumb': [names]}."""
+    'category_name': str, 'breadcrumb': [names],
+    'children': [{'code', 'name', 'is_parent'}]  (the whole carousel, parents included),
+    'brands': [(code, name, count)]  (the brand filter)}."""
     flight = next_flight_text(html)
     products = _product_boxes(flight)
     meta = json_after(flight, '"searchMeta":') or {}
     pills = json_after(flight, '"pills":') or {}
-    subs = [(c.get("code"), c.get("name")) for c in (pills.get("categoryCarousel") or [])
-            if isinstance(c, dict) and c.get("code")]
+    carousel = [c for c in (pills.get("categoryCarousel") or []) if isinstance(c, dict) and c.get("code")]
+    subs = [(c.get("code"), c.get("name")) for c in carousel]
     ld = extract_ld_json(html)
     return {
         "products": products,
         "meta": meta,
         "subcategories": subs,
+        "children": [{"code": str(c["code"]), "name": str(c.get("name") or ""), "is_parent": bool(c.get("isParent"))}
+                     for c in carousel],
+        "brands": _brand_facet(flight, pills),
         "category_name": str(pills.get("category") or ""),
         "breadcrumb": _breadcrumb_names(ld),
     }
+
+
+_BRAND_INDEX_RE = re.compile(
+    r'<a[^>]*href="/(?P<sf>[a-z]+-[a-z]{2})/(?P<code>[^"/?#]+)/"[^>]*>\s*<p[^>]*BrandList_brandName[^>]*>(?P<name>[^<]*)</p>')
+
+
+def parse_brand_index(html: str, storefront: str) -> List[Tuple[str, str]]:
+    """The brand index page (/uae-en/brands/) → [(brand code, name)] in page order. The page is server-rendered;
+    brand links sit in <p class="BrandList_brandName…"> (the menu's own links are not matched)."""
+    out, seen = [], set()
+    for m in _BRAND_INDEX_RE.finditer(html or ""):
+        code = m.group("code")
+        if m.group("sf") == storefront and code not in seen:
+            seen.add(code)
+            out.append((code, html_lib.unescape(m.group("name")).strip()))
+    return out
 
 
 def _sold_recently(product: dict) -> Tuple[str, Optional[int]]:
@@ -297,6 +423,7 @@ async def _get_listing_page(storefront: str, code: str, page: int) -> Tuple[str,
     return "ok", parsed
 
 
+@_closes_browser
 async def fetch_subcategories(target: str, storefront: str = DEFAULT_STOREFRONT) -> List[Tuple[str, str]]:
     """The sub-categories the page of `target` offers (code, name) — handy for choosing targets."""
     resolved = _resolve_target(target, storefront)
@@ -372,6 +499,7 @@ async def _crawl_target(sf: str, code: str, target: str, expand: bool, max_produ
     return complete
 
 
+@_closes_browser
 async def _run_listing(targets: List[str], final_prefix: str, title: str, storefront: str, expand: bool,
                        max_products: Optional[int], resume: Optional[bool]) -> pd.DataFrame:
     if storefront not in STOREFRONTS:
@@ -440,6 +568,337 @@ async def run_brand_products(
     """Products of brand pages — brand codes like 'skin1004', 'men-beauty/clinique' or namshi.com URLs."""
     return await _run_listing(targets, "namshi_listing_brand", "Brand products", storefront, expand,
                               max_products_per_target, resume)
+
+
+# ════════════════════════════════════════════════════════════════
+# Whole site
+# ════════════════════════════════════════════════════════════════
+def _is_capped(meta: dict) -> bool:
+    """True when the site counts more products in a listing than its pages reach
+    (searchMeta.totalCount > totalPages × 60; totalPages stops at 166)."""
+    total = int(to_number(meta.get("totalCount")) or 0)
+    pages = int(to_number(meta.get("totalPages")) or 0)
+    return total > pages * PAGE_SIZE
+
+
+async def _read_unit_pages(sf: str, path: str, cat: str, first: dict, rows: List[dict]) -> Tuple[bool, int]:
+    """Every page of one listing, starting from its already-parsed page 1, into `rows` (filled as it goes,
+    so a stopped run keeps them). Returns (every page read, pages read)."""
+    total_pages = min(int(to_number(first["meta"].get("totalPages")) or 1), SITE_MAX_PAGES)
+    parsed, page = first, 1
+    while True:
+        for p in parsed["products"]:
+            rows.append(_listing_row(sf, f"{sf}/{path}", cat, parsed["category_name"], parsed["breadcrumb"],
+                                     len(rows) + 1, page, p))
+        if page % 10 == 0 or page == total_pages:
+            print(f"   📄 {path} page {page}/{total_pages}  ({len(rows):,} rows)")
+        if page >= total_pages:
+            return True, page
+        page += 1
+        _, parsed = await _get_listing_page(sf, path, page)
+        if parsed is None:
+            return False, page - 1
+
+
+def _site_seeds(seeds: Optional[List[str]], storefront: str) -> List[str]:
+    """Category codes / URLs given by the caller (Enter / 'ALL' / nothing = SITE_SEEDS) → category codes."""
+    seeds = [s for s in (seeds or []) if s.strip() and s.strip().upper() not in ("ALL", "*")]
+    if not seeds:
+        return list(SITE_SEEDS)
+    out: List[str] = []
+    for text in seeds:
+        resolved = _resolve_target(text, storefront)
+        if resolved and resolved[0] == storefront and resolved[1] not in out:
+            out.append(resolved[1])
+    return out
+
+
+def site_checkpoint_summary() -> Optional[dict]:
+    """What an earlier whole-site run left: {'rows', 'products', 'listings_done', 'last_collected'}."""
+    path = Path(_out.temp_dir) / f"{_CHECKPOINT_FILES['site']}.csv"
+    if not path.exists():
+        return None
+    try:
+        df = pd.read_csv(path, usecols=["product_sku", "collected_at"], dtype=str)
+    except Exception:
+        return None
+    if df.empty:
+        return None
+    done = {k for k in _out.read_done(_CHECKPOINT_FILES["site"]) if not k.startswith("check|")}
+    return {"rows": len(df), "products": df["product_sku"].nunique(), "listings_done": len(done),
+            "last_collected": df["collected_at"].max()}
+
+
+class _SiteCrawl:
+    """One whole-site run. Rows go to an append-only CSV listing by listing; a listing is noted as done (side
+    file) only after all of its rows are written, so a stop at any moment is safe to resume."""
+
+    def __init__(self, storefront: str, resume: bool):
+        self.sf = storefront
+        self.prefix = _CHECKPOINT_FILES["site"]
+        self.rows_path = Path(_out.temp_dir) / f"{self.prefix}.csv"
+        self.cov_path = Path(_out.temp_dir) / f"{_CHECKPOINT_FILES['site_coverage']}.csv"
+        self.seen: set = set()                 # "storefront|sku" of every product collected
+        self.by_brand: Counter = Counter()     # brand code → distinct products collected
+        self.units_run = 0
+        if resume:
+            self.done = _out.read_done(self.prefix)
+            self._load_seen()
+        else:
+            self.done = set()
+            _out.reset_done(self.prefix)
+            for p in (self.rows_path, self.cov_path):
+                p.unlink(missing_ok=True)
+
+    # ── bookkeeping ────────────────────────────────────────────
+    def _mark(self, key: str) -> None:
+        _out.mark_done(self.prefix, key)
+        self.done.add(key)
+
+    def _load_seen(self) -> None:
+        if not self.rows_path.exists():
+            return
+        try:
+            df = pd.read_csv(self.rows_path, usecols=["storefront", "product_sku", "brand_code"], dtype=str)
+        except Exception as e:
+            print(f"⚠️  Could not read the earlier rows {self.rows_path}: {e}")
+            return
+        for sf, sku, brand in zip(df["storefront"], df["product_sku"], df["brand_code"].fillna("")):
+            key = f"{sf}|{sku}"
+            if key not in self.seen:
+                self.seen.add(key)
+                self.by_brand[brand] += 1
+        print(f"🔁 Resuming: {len(self.seen):,} product(s) already collected, "
+              f"{len([k for k in self.done if not k.startswith('check|')]):,} listing(s) done")
+
+    def add_rows(self, rows: List[dict]) -> None:
+        if not rows:
+            return
+        pd.DataFrame(rows).to_csv(self.rows_path, mode="a", header=not self.rows_path.exists(),
+                                  index=False, encoding="utf-8-sig")
+        for r in rows:
+            key = f"{r['storefront']}|{r['product_sku']}"
+            if key not in self.seen:
+                self.seen.add(key)
+                self.by_brand[r["brand_code"]] += 1
+
+    def cover(self, unit: str, depth: int, action: str, total=None, pages=None, rows: int = 0, note: str = "") -> None:
+        row = {"collected_at": collected_at(), "listing": unit, "depth": depth, "action": action,
+               "site_total": total, "pages_read": pages, "rows_read": rows, "note": note}
+        pd.DataFrame([row]).to_csv(self.cov_path, mode="a", header=not self.cov_path.exists(),
+                                   index=False, encoding="utf-8-sig")
+
+    # ── one listing ────────────────────────────────────────────
+    @staticmethod
+    def _children(cat: str, depth: int, first: dict) -> List[str]:
+        """Sub-categories of a listing from its carousel. The carousel also lists the parent (isParent) — left
+        out. Below the top level only codes that extend this one are followed (kids-girls under kids-…);
+        a top-level seed (or a brand page, which has no category) may point to any of its entries."""
+        top = depth == 0 or not cat
+        out = []
+        for c in first["children"]:
+            code = c["code"]
+            if c["is_parent"] or code == cat:
+                continue
+            if top or code.startswith(cat + "-"):
+                out.append(code)
+        return list(dict.fromkeys(out))
+
+    async def process(self, cat: str, brand: str, depth: int, stack: list, first: Optional[dict] = None) -> None:
+        """Read one listing (category, brand, or category/brand) — or, when the site shows less than it counts,
+        queue its parts on `stack`. `first` = page 1 when the caller already has it."""
+        path = "/".join(p for p in (cat, brand) if p)
+        key = f"{self.sf}|{cat}|{brand}"
+        unit = f"{self.sf}/{path}"
+        if key in self.done:
+            return
+        if self.units_run >= SITE_MAX_UNITS:
+            raise RunStopped(f"opened {SITE_MAX_UNITS:,} listings in one run — stopping (resume to continue)")
+        self.units_run += 1
+
+        if first is None:
+            print(f"\n📂 {unit}  (depth {depth}, {len(stack)} queued, {len(self.seen):,} products so far)")
+            status, first = await _get_listing_page(self.sf, path, 1)
+            if first is None:
+                self.cover(unit, depth, "not found" if status == "missing" else "failed",
+                           note="page 1 could not be read")
+                return
+        meta = first["meta"]
+        total = int(to_number(meta.get("totalCount")) or 0)
+
+        capped = _is_capped(meta)
+        if capped and depth < SITE_MAX_DEPTH:
+            kids = self._children(cat, depth, first)
+            if kids:
+                print(f"   ✂️  {total:,} products — more than the pages reach; splitting into {len(kids)} sub-categories")
+                self.cover(unit, depth, "split by category", total, note=f"{len(kids)} sub-categories")
+                stack.extend((c, brand, depth + 1) for c in reversed(kids))
+                return
+            brands = [code for code, _, n in first["brands"] if n > 0]
+            if brands and not brand:
+                print(f"   ✂️  {total:,} products and no sub-categories; splitting into {len(brands)} brands")
+                self.cover(unit, depth, "split by brand", total, note=f"{len(brands)} brands")
+                stack.extend((cat, b, depth + 1) for b in reversed(brands))
+                return
+
+        rows: List[dict] = []
+        complete, pages = False, 0
+        try:
+            complete, pages = await _read_unit_pages(self.sf, path, cat, first, rows)
+        finally:                                 # keeps the rows even when the run stops inside this listing
+            self.add_rows(rows)
+        if capped:
+            note = f"site counts {total:,} but its pages reach {pages * PAGE_SIZE:,} — the rest is not readable here"
+            action = "capped"
+        elif not complete:
+            note, action = "stopped before the last page — will be read again on resume", "partial"
+        else:
+            note, action = "", "read"
+        if complete:
+            self._mark(key)
+        self.cover(unit, depth, action, total, pages, len(rows), note)
+        print(f"   ✅ {action}: {len(rows):,} row(s), {pages} page(s)  →  {len(self.seen):,} distinct products")
+
+    async def drain(self, stack: list) -> None:
+        while stack:
+            cat, brand, depth = stack.pop()
+            await self.process(cat, brand, depth, stack)
+
+    # ── brand check ────────────────────────────────────────────
+    async def check_brands(self) -> None:
+        """Read the brand index; every brand whose page counts clearly more products than were collected is read."""
+        resp = await _http().get(f"{SITE}/{self.sf}/brands/", "brand index")
+        if resp is None or resp.status_code != 200:
+            print("   ⚠️  The brand index could not be read — brand check skipped")
+            return
+        brands = parse_brand_index(resp.text, self.sf)
+        if not brands:
+            print("   ⚠️  No brands found on the brand index page — brand check skipped")
+            _out.dump_debug("brand_index", resp.text)
+            return
+        print(f"\n🔎 Brand check: {len(brands):,} brands on the index (one page each, ~{len(brands) * sum(REQUEST_DELAY) / 2 / 60:.0f} min "
+              f"before any brand is read)")
+        read = 0
+        for i, (code, name) in enumerate(brands, 1):
+            ckey = f"check|{self.sf}|{code}"
+            if ckey in self.done or f"{self.sf}||{code}" in self.done:
+                continue
+            status, first = await _get_listing_page(self.sf, code, 1)
+            if first is None:
+                self.cover(f"{self.sf}/{code}", 0, "brand check: " + ("not found" if status == "missing" else "failed"))
+                continue
+            total = int(to_number(first["meta"].get("totalCount")) or 0)
+            have = self.by_brand.get(code, 0)
+            if total - have <= max(SITE_GAP_MIN, int(total * SITE_GAP_PCT)):
+                self._mark(ckey)
+                self.cover(f"{self.sf}/{code}", 0, "brand ok", total, rows=have)
+                if i % 50 == 0:
+                    print(f"   …{i:,}/{len(brands):,} brands checked, {read} read so far")
+                continue
+            read += 1
+            print(f"\n🔎 [{i:,}/{len(brands):,}] {name}: the site counts {total:,}, collected {have:,} — reading it")
+            stack: list = []
+            await self.process("", code, 0, stack, first=first)
+            await self.drain(stack)
+            self._mark(ckey)
+
+    # ── final files ────────────────────────────────────────────
+    def finish(self) -> pd.DataFrame:
+        if not self.rows_path.exists():
+            print("   ⚠️  No data to save: namshi_site")
+            return pd.DataFrame()
+        df = pd.read_csv(self.rows_path, dtype={c: str for c in ("product_sku", "variant_sku", "category_code")})
+        if df.empty:
+            print("   ⚠️  No data to save: namshi_site")
+            return pd.DataFrame()
+        total_rows = len(df)
+        depth = df["category_code"].fillna("").str.len()          # the deepest listing a product was seen in wins
+        df = (df.assign(_depth=depth).sort_values("_depth", ascending=False, kind="stable")
+                .drop(columns="_depth").drop_duplicates(subset=LISTING_DEDUPE_COLS)
+                .sort_values(["target", "rank"], kind="stable").reset_index(drop=True))
+
+        stamp = make_timestamp()
+        csv_path = Path(_out.output_dir) / f"namshi_site_{stamp}.csv"
+        df.to_csv(csv_path, index=False, encoding="utf-8-sig")
+        xlsx_paths = write_xlsx_parts(df, _out.output_dir, f"namshi_site_{stamp}", SITE_XLSX_ROWS, "namshi")
+
+        cov_path = None
+        outcomes = ""
+        if self.cov_path.exists():
+            cov = pd.read_csv(self.cov_path)
+            cov["note"] = cov["note"].fillna("")
+            cov = cov.drop_duplicates(subset=["listing"], keep="last")      # a resumed run re-visits listings
+            counts = cov["action"].value_counts().to_dict()
+            outcomes = ", ".join(f"{k}: {v:,}" for k, v in counts.items())
+            cov_path = Path(_out.output_dir) / f"namshi_site_coverage_{stamp}.xlsx"
+            sanitize_for_excel(cov).to_excel(cov_path, index=False)
+            problems = cov[cov["action"].isin(["capped", "partial", "failed", "not found"])
+                           | cov["action"].astype(str).str.startswith("brand check")]
+            if len(problems):
+                print(f"\n⚠️  {len(problems):,} listing(s) are not complete (see the coverage file):")
+                for _, r in problems.head(15).iterrows():
+                    print(f"   • {r['listing']}: {r['action']} — {r['note']}")
+                if len(problems) > 15:
+                    print(f"   … and {len(problems) - 15:,} more")
+
+        print("\n" + "=" * 60)
+        print("✅ WHOLE-SITE FILE SAVED : namshi_site")
+        print(f"📊 Distinct products    : {len(df):,}  (from {total_rows:,} rows read)")
+        print(f"💾 CSV (everything)     : {csv_path}")
+        print(f"💾 XLSX                 : {len(xlsx_paths)} part(s) of ≤ {SITE_XLSX_ROWS:,} rows in {_out.output_dir}")
+        if cov_path:
+            print(f"🧭 Coverage             : {cov_path}")
+            print(f"   listings by outcome  : {outcomes}")
+        print("=" * 60)
+        return df
+
+
+@_closes_browser
+async def run_whole_site(
+    storefront: str = DEFAULT_STOREFRONT,
+    seeds: Optional[List[str]] = None,
+    verify_brands: bool = True,
+    resume: Optional[bool] = None,
+) -> pd.DataFrame:
+    """Every product of one storefront, from its public listing pages.
+
+    seeds         : department category codes / URLs to start from (None or 'ALL' = SITE_SEEDS) — pass
+                    e.g. ["women-beauty", "men-beauty"] to take only those departments
+    verify_brands : after the category crawl, read the brand index and read every brand whose page counts
+                    clearly more products than were collected (~1,600 requests just to check)
+    resume        : True = continue an earlier run (listings it finished are skipped)
+
+    Size, honestly (2026-12-14): women-clothing alone shows 159,089 products, kids 65,160, home 23,228 — the
+    storefront is several hundred thousand products, ~60 per page, ~1.8 MB per page, 3–5 s apart: a full run
+    is many hours (likely more than a day) and gigabytes of traffic. It can be stopped any time and resumed.
+    What it does NOT get: a listing the site counts above ~10,000 is split (sub-categories, then brands); if a
+    part is still too big, only its first ~10,000 are readable — the coverage file lists those as 'capped'.
+    Prices / stock are as of each page's moment, so a long run mixes days. Only uae-en has been tested.
+    """
+    if storefront not in STOREFRONTS:
+        print(f"⚠️  Storefront '{storefront}' has not been tested (known: {', '.join(STOREFRONTS)}) — trying anyway.")
+    seed_codes = _site_seeds(seeds, storefront)
+    if not seed_codes:
+        print("❌ Whole site: no usable department given.")
+        return pd.DataFrame()
+    use_resume = RESUME_FROM_BACKUP if resume is None else resume
+    crawl = _SiteCrawl(storefront, use_resume)
+    _http().reset_run()
+
+    print(f"\n🌐 Namshi — WHOLE SITE ({storefront}): {len(seed_codes)} department(s): {', '.join(seed_codes)}")
+    print(f"   Brand check afterwards: {'yes' if verify_brands else 'no'}.  A listing is saved as soon as it is read —")
+    print("   press Ctrl+C or close the window at any time and continue later with 'resume'.")
+    try:
+        await crawl.drain([(c, "", 0) for c in reversed(seed_codes)])
+        if verify_brands:
+            await crawl.check_brands()
+    except RunStopped as e:
+        print(f"\n🛑 Stopped: {e}")
+        print("   Everything read so far is saved — run again and answer 'continue' to carry on from here.")
+    except Exception as e:
+        print(f"\n🛑 Stopped by unexpected error — saving what was collected: {where(e)}")
+        print("   Everything read so far is saved — run again and answer 'continue' to carry on from here.")
+    return crawl.finish()
 
 
 # ════════════════════════════════════════════════════════════════
@@ -516,6 +975,7 @@ def _targets_from_input(product_urls: Optional[List[str]], df_product: Optional[
     return targets
 
 
+@_closes_browser
 async def run_product_detail(
     product_urls: Optional[List[str]] = None,
     df_product: Optional[pd.DataFrame] = None,
@@ -582,12 +1042,29 @@ def _cli() -> None:
     parser.add_argument("--detail", type=int, default=0,
                         help="also fetch details for the first N listed products (-1 = all)")
     parser.add_argument("--subcategories", default="", help="just list the sub-categories of this category code")
+    parser.add_argument("--site", action="store_true",
+                        help="the WHOLE storefront (hundreds of thousands of products — many hours, resumable)")
+    parser.add_argument("--departments", default="",
+                        help="with --site: only these department category codes, comma separated "
+                        "(default: every department, e.g. women-beauty,men-beauty)")
+    parser.add_argument("--no-verify-brands", action="store_true",
+                        help="with --site: skip the final brand-index check")
+    parser.add_argument("--resume", action="store_true", help="with --site: continue the earlier whole-site run")
+    parser.add_argument("--plain", action="store_true",
+                        help="fetch with plain HTTP (requests) instead of a real browser window — only works where "
+                        "namshi.com answers scripts")
     args = parser.parse_args()
+    if args.plain:
+        set_client_mode("plain")
 
     def split(text: str) -> List[str]:
         return [s.strip() for s in text.split(",") if s.strip()]
 
     async def main():
+        if args.site:
+            await run_whole_site(args.storefront, split(args.departments) or None,
+                                 verify_brands=not args.no_verify_brands, resume=args.resume)
+            return
         if args.subcategories:
             for code, name in await fetch_subcategories(args.subcategories, args.storefront):
                 print(f"{code}\t{name}")
@@ -607,6 +1084,7 @@ def _cli() -> None:
             await run_product_detail(df_product=subset, storefront=args.storefront)
         if not (args.categories or args.brands):
             parser.print_help()
+            print("\nWhole storefront:  python -m scrapers.cloak_namshi --site [--departments women-beauty,men-beauty]")
 
     asyncio.run(main())
 

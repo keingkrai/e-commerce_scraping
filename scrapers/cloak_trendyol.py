@@ -2,7 +2,7 @@
 cloak_trendyol.py
 ────────────────────────────────────────────────────────────────
 Trendyol (www.trendyol.com, Türkiye — also sells cosmetics at scale: category
-"Kozmetik & Kişisel Bakım" lists 378,000+ items) scraper: category / brand-category
+"Kozmetik & Kişisel Bakım" counts ~376,000 items — the page itself says "100.000+" — of which only ~5,000 can be read) scraper: category / brand-category
 listings, product details and the sample reviews. No login, no browser window:
 plain `requests` (see _plain_common.py — robots.txt is read first and obeyed).
 
@@ -33,6 +33,23 @@ parameters (filtreler=, siralama=, fiyat=, seller=, …) and several Gulf sub-pa
 only uses category pages (/<name>-x-c<id>), brand-category pages (/<brand>-x-b<id>-c<id>) and
 product pages — never search.
 
+Whole-site mode (run_whole_site) — what the site really allows (checked in a browser 2026-12-14):
+  • A listing answers 404 from `?pi=139` on: only 138 pages × 36 = 4,968 products are readable per
+    category, whatever `total` says (kozmetik: total 376,163, shown on the page as "100.000+"; ?pi=138
+    answers 200 and ?pi=139 404 — re-checked from Python 2026-12-14). Sorting / filter parameters are
+    disallowed by robots.txt, and so is the aggregation API the page's filters come from.
+  • The whole catalogue is tens of millions of products (371 product sitemaps of up to 50,000 URLs) —
+    it cannot be taken page by page. What the site lists publicly and flatly (no parent / child tree
+    anywhere on the pages) is /sitemap_categories.xml (3,733 categories, `<slug>-x-c<id>`) and
+    /sitemap_search_combinations*.xml (brand-in-category pages `<slug>-x-b<brandId>-c<categoryId>`).
+  • So the mode works like this: pick the categories (BEAUTY = a keyword list, ALL = every category in
+    the sitemap, or your own slugs / ids / keywords), read each one's 138 pages, and for a category
+    that shows more than that split it into its brand-in-category pages from the combinations sitemap.
+    Each product keeps its own leaf category (category_id / category_name come from the product).
+    Whatever still can't be reached is listed in a coverage file — it never claims completeness.
+  • The `c<id>` of a URL is NOT the product's category id, and the product's brandId is NOT the `b<id>`
+    of a URL — the two id spaces differ; only the sitemaps connect a category to its brands.
+
 Not done on purpose:
   • Keyword search (robots.txt), reviews beyond the 20 in the page's JSON-LD (the rest come from
     api gateway paths this module does not call), the Gulf storefronts (not tested; several are
@@ -46,6 +63,8 @@ Not done on purpose:
 Public entry-points:
   run_category_products(targets)          →  pd.DataFrame  listing rows ("kozmetik", "cilt-bakimi-x-c85", URLs)
   run_brand_products(targets)             →  pd.DataFrame  listing rows (brand-category slugs / URLs)
+  run_whole_site(scope)                   →  pd.DataFrame  listing rows of many categories ("BEAUTY", "ALL", keywords)
+  list_site_categories(scope)             →  list of (slug, category id) a scope matches (one request)
   run_product_detail(product_urls | df)   →  pd.DataFrame  detail rows
   run_product_reviews(product_urls | df)  →  pd.DataFrame  review rows (≤ 20 per product)
   parse_count_text(text)                  →  int | None    "3000+" / "5B+" / "105,1B" / "1M" → number
@@ -54,14 +73,16 @@ Public entry-points:
 
 import asyncio
 import re
+import time
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 import pandas as pd
 
 from scrapers._plain_common import (
-    Outputs, PlainClient, RunStopped, collected_at, extract_ld_json, json_after,
-    scraped_date, to_number, where,
+    Outputs, PlainClient, RunStopped, collected_at, extract_ld_json, json_after, make_timestamp,
+    sanitize_for_excel, scraped_date, to_number, where, write_xlsx_parts,
 )
 
 # ════════════════════════════════════════════════════════════════
@@ -93,7 +114,28 @@ _CHECKPOINT_FILES = {
     "listing": "temp_trendyol_listing",
     "detail":  "temp_trendyol_detail",
     "review":  "temp_trendyol_review",
+    "site":    "temp_trendyol_site",
+    "site_coverage": "temp_trendyol_site_coverage",
+    "combos":  "temp_trendyol_combos",
 }
+
+# ── whole-site mode ──────────────────────────────────────────────
+CATEGORY_SITEMAP_URL = SITE + "/sitemap_categories.xml"
+SITEMAP_INDEX_URL = SITE + "/sitemap_index.xml"
+SITE_WINDOW_ITEMS = LIST_PAGE_SIZE * 138   # ?pi=139+ answers 404 (checked on kozmetik, 2026-12-14) → 4,968 per listing
+SITE_MAX_UNITS = 30000                     # safety stop on the listings one run opens
+SITE_XLSX_ROWS = 100_000                   # rows per .xlsx part of the final file (the .csv holds everything)
+COMBOS_MAX_AGE_DAYS = 7                    # the brand-in-category list is re-downloaded after this many days
+# Beauty / personal-care words, matched at the START of a hyphen-separated word of a category slug
+# (so "oje" finds oje-x-c… but not "projektor"). The list of matches is saved and printed — check it.
+BEAUTY_KEYWORDS = (
+    "kozmetik", "makyaj", "cilt-bakim", "sac-bakim", "parfum", "deodorant", "sampuan", "dus-jeli", "maskara",
+    "fondoten", "oje", "epilasyon", "agiz-bakim", "kisisel-bakim", "nemlendirici", "losyon", "serum", "ruj",
+    "kirpik", "tiras", "gunes-krem", "yuz-temizle", "sac-boya", "dudak",
+)
+# Words that, at the start of a slug word, drop a category from a BEAUTY match (pet / car / carpet shampoo, laundry
+# perfume, air humidifier, vanity-table furniture …). Only BEAUTY applies it — keywords you type are taken as given.
+BEAUTY_EXCLUDE = ("kedi", "kopek", "hali", "oto", "camasir", "hava", "tuvalet-masasi", "organizer")
 
 _out = Outputs("trendyol", text_cols=["product_id", "merchant_id", "barcode"])
 _client: Optional[PlainClient] = None
@@ -115,7 +157,9 @@ def _http() -> PlainClient:
 
 
 def checkpoint_summary(kind: str) -> Optional[dict]:
-    """What the 'listing' / 'detail' / 'review' checkpoint holds, so a caller can offer to resume."""
+    """What the 'listing' / 'detail' / 'review' / 'site' checkpoint holds, so a caller can offer to resume."""
+    if kind == "site":
+        return site_checkpoint_summary()
     return _out.checkpoint_summary(_CHECKPOINT_FILES[kind])
 
 
@@ -264,9 +308,10 @@ async def _fetch_page(url: str, what: str):
 
 
 async def _collect_listing(slug: str, base_url: str, target: str, max_products: Optional[int],
-                           rows: List[dict]) -> bool:
+                           rows: List[dict], info: Optional[dict] = None) -> bool:
     """Read the pages of one listing into `rows` (filled as it goes, so a stopped run keeps them).
-    Returns False when a page could not be read — the listing is then not finished."""
+    Returns False when a page could not be read — the listing is then not finished.
+    `info` (optional) gets: total (what page 1 says), pages (pages read), missing (page 1 was a 404)."""
     page = 1
     while page <= MAX_PAGES_PER_TARGET:
         url = base_url + (f"?pi={page}" if page > 1 else "")
@@ -276,6 +321,8 @@ async def _collect_listing(slug: str, base_url: str, target: str, max_products: 
         if resp.status_code == 404:
             print(f"   ℹ️  {slug} p{page}: no such page — the listing ends here" if page > 1
                   else f"   ⚠️  {slug}: page not found (wrong category slug?)")
+            if info is not None and page == 1:
+                info["missing"] = True
             break
         if resp.status_code != 200:
             print(f"   ⚠️  {slug} p{page}: HTTP {resp.status_code}")
@@ -293,6 +340,10 @@ async def _collect_listing(slug: str, base_url: str, target: str, max_products: 
         if shown is not None and shown != page:
             print(f"   ℹ️  {slug}: asked for page {page}, the site shows page {shown} — stopping")
             break
+        if info is not None:
+            if page == 1:
+                info["total"] = int(to_number(data.get("total")) or 0)
+            info["pages"] = page
         for p in products:
             if max_products and len(rows) >= max_products:
                 break
@@ -376,6 +427,372 @@ async def run_brand_products(
     (copy them from the site: brand name + category page). Search by brand name is not used (robots.txt)."""
     return await _run_listing(targets, "trendyol_listing_brand", "Brand products",
                               max_products_per_target, resume)
+
+
+# ════════════════════════════════════════════════════════════════
+# Whole site (sitemap-driven sweep)
+# ════════════════════════════════════════════════════════════════
+_LOC_RE = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>")
+_CATEGORY_URL_RE = re.compile(r"/([^/?#]+-x-c(\d+))/?$")
+_COMBO_URL_RE = re.compile(r"/([^/?#]+-x-b(\d+)-c(\d+))/?$")
+_TR_FOLD = str.maketrans({"ç": "c", "ğ": "g", "ı": "i", "İ": "i", "ö": "o", "ş": "s", "ü": "u",
+                          "Ç": "c", "Ğ": "g", "Ö": "o", "Ş": "s", "Ü": "u"})
+
+
+def _fold(text: str) -> str:
+    return str(text or "").translate(_TR_FOLD).lower()
+
+
+def parse_category_sitemap(xml: str) -> List[Tuple[str, int]]:
+    """sitemap_categories.xml → [(slug like 'makyaj-x-c100', category id)] in file order, no repeats."""
+    out, seen = [], set()
+    for loc in _LOC_RE.findall(xml or ""):
+        m = _CATEGORY_URL_RE.search(loc)
+        if m and int(m.group(2)) not in seen:
+            seen.add(int(m.group(2)))
+            out.append((m.group(1), int(m.group(2))))
+    return out
+
+
+def parse_combo_sitemap(xml: str) -> List[Tuple[str, int, int]]:
+    """sitemap_search_combinations*.xml → [(slug, brand id, category id)] for brand-in-category pages only
+    (`<slug>-x-b<id>-c<id>`); the colour / gender / attribute variants (-r…, -g…, -a…-v…) are left out."""
+    return [(m.group(1), int(m.group(2)), int(m.group(3)))
+            for loc in _LOC_RE.findall(xml or "") for m in [_COMBO_URL_RE.search(loc)] if m]
+
+
+def select_categories(categories: List[Tuple[str, int]], scope: Optional[List[str]]) -> List[Tuple[str, int]]:
+    """The categories a scope names. scope items: ALL (or empty) = every category · BEAUTY = BEAUTY_KEYWORDS ·
+    a preset / slug / URL / bare id (cilt-bakimi, makyaj-x-c100, 100) = that category · anything else = a
+    keyword, matched at the start of a hyphen-separated word of the slug (sampuan, goz-makyaj). Sorted by
+    category id, so the broad top-level categories come first."""
+    tokens = [t.strip() for t in (scope or []) if t and t.strip()]
+    if not tokens or any(t.upper() in ("ALL", "*") for t in tokens):
+        return sorted(categories, key=lambda c: c[1])
+    ids, words, beauty, explicit = set(), [], [], {}
+    for t in tokens:
+        if t.upper() == "BEAUTY":
+            beauty.extend(BEAUTY_KEYWORDS)
+            continue
+        low = t.lower()
+        resolved = _resolve_target(t)
+        if low in CATEGORY_PRESETS or (resolved and _CATEGORY_URL_RE.search("/" + resolved[0])):
+            slug = resolved[0] if resolved else CATEGORY_PRESETS[low]
+            m = _CATEGORY_URL_RE.search("/" + slug)
+            if m:
+                explicit[int(m.group(2))] = m.group(1)
+            continue
+        if re.fullmatch(r"c?\d+", low):
+            ids.add(int(low.lstrip("c")))
+            continue
+        words.append(_fold(t).strip().replace(" ", "-"))
+    chosen = dict(explicit)
+    for slug, cid in categories:
+        s = "-" + _fold(slug)
+        beauty_hit = any("-" + w in s for w in beauty) and not any("-" + x in s for x in BEAUTY_EXCLUDE)
+        if cid in ids or beauty_hit or any("-" + w in s for w in words):
+            chosen.setdefault(cid, slug)
+    return sorted(((s, c) for c, s in chosen.items()), key=lambda c: c[1])
+
+
+async def _get_text(url: str, what: str) -> Optional[str]:
+    resp = await _http().get(url, what)
+    if resp is None or resp.status_code != 200:
+        print(f"   ⚠️  {what}: could not be read" + (f" (HTTP {resp.status_code})" if resp is not None else ""))
+        return None
+    return resp.text
+
+
+async def list_site_categories(scope: Optional[List[str]] = None) -> List[Tuple[str, int]]:
+    """(slug, category id) of every category a scope matches — one request (the category sitemap)."""
+    _http().reset_run()
+    xml = await _get_text(CATEGORY_SITEMAP_URL, "category sitemap")
+    if not xml:
+        return []
+    categories = parse_category_sitemap(xml)
+    print(f"   🗂️  the category sitemap lists {len(categories):,} categories")
+    return select_categories(categories, scope)
+
+
+async def _load_combos() -> Dict[int, List[Tuple[int, str]]]:
+    """{category id: [(brand id, slug of the brand-in-category page)]} from the combinations sitemaps (6 files of
+    ~16 MB). Kept in a CSV next to the checkpoints for COMBOS_MAX_AGE_DAYS."""
+    path = Path(_out.temp_dir) / f"{_CHECKPOINT_FILES['combos']}.csv"
+    triples: List[Tuple[str, int, int]] = []
+    if path.exists() and time.time() - path.stat().st_mtime < COMBOS_MAX_AGE_DAYS * 86400:
+        try:
+            df = pd.read_csv(path, dtype={"slug": str})
+            triples = list(zip(df["slug"], df["brand_id"].astype(int), df["category_id"].astype(int)))
+            print(f"   🗂️  brand-in-category list from {path.name}: {len(triples):,} pages")
+        except Exception as e:
+            print(f"   ⚠️  could not read {path}: {e}")
+            triples = []
+    if not triples:
+        index = await _get_text(SITEMAP_INDEX_URL, "sitemap index")
+        files = sorted({loc for loc in _LOC_RE.findall(index or "")
+                        if re.fullmatch(re.escape(SITE) + r"/sitemap_search_combinations\d*\.xml", loc)})
+        print(f"   🗂️  downloading {len(files)} combination sitemap(s) (~16 MB each) …")
+        complete = bool(files)
+        for loc in files:
+            xml = await _get_text(loc, loc.rsplit("/", 1)[-1])
+            if xml is None:
+                complete = False
+                continue
+            triples.extend(parse_combo_sitemap(xml))
+        triples = list(dict.fromkeys(triples))
+        if triples and complete:
+            pd.DataFrame(triples, columns=["slug", "brand_id", "category_id"]).to_csv(path, index=False)
+        print(f"   🗂️  {len(triples):,} brand-in-category pages known" + ("" if complete else " (list incomplete)"))
+    combos: Dict[int, List[Tuple[int, str]]] = {}
+    for slug, bid, cid in triples:
+        combos.setdefault(int(cid), []).append((int(bid), str(slug)))
+    return combos
+
+
+def site_checkpoint_summary() -> Optional[dict]:
+    """What an earlier whole-site run left: {'rows', 'products', 'listings_done', 'last_collected'}."""
+    path = Path(_out.temp_dir) / f"{_CHECKPOINT_FILES['site']}.csv"
+    if not path.exists():
+        return None
+    try:
+        df = pd.read_csv(path, usecols=["product_id", "collected_at"], dtype=str)
+    except Exception:
+        return None
+    if df.empty:
+        return None
+    done = {k for k in _out.read_done(_CHECKPOINT_FILES["site"]) if k.startswith("c")}
+    return {"rows": len(df), "products": df["product_id"].nunique(), "listings_done": len(done),
+            "last_collected": df["collected_at"].max()}
+
+
+class _SiteCrawl:
+    """One whole-site run. New products are appended to a CSV as each page set is read; a category (and each of its
+    brand-in-category pages) is noted in a side file only once it is finished, so a stop at any moment is safe."""
+
+    def __init__(self, resume: bool, split_by_brand: bool):
+        self.prefix = _CHECKPOINT_FILES["site"]
+        self.rows_path = Path(_out.temp_dir) / f"{self.prefix}.csv"
+        self.cov_path = Path(_out.temp_dir) / f"{_CHECKPOINT_FILES['site_coverage']}.csv"
+        self.split_by_brand = split_by_brand
+        self.seen: set = set()
+        self.units_run = 0
+        self.combos: Optional[Dict[int, List[Tuple[int, str]]]] = None
+        if resume:
+            self.done = _out.read_done(self.prefix)
+            self._load_seen()
+        else:
+            self.done = set()
+            _out.reset_done(self.prefix)
+            for p in (self.rows_path, self.cov_path):
+                p.unlink(missing_ok=True)
+
+    def _mark(self, key: str) -> None:
+        _out.mark_done(self.prefix, key)
+        self.done.add(key)
+
+    def _load_seen(self) -> None:
+        if not self.rows_path.exists():
+            return
+        try:
+            self.seen = set(pd.read_csv(self.rows_path, usecols=["product_id"], dtype=str)["product_id"].dropna())
+        except Exception as e:
+            print(f"⚠️  Could not read the earlier rows {self.rows_path}: {e}")
+            return
+        print(f"🔁 Resuming: {len(self.seen):,} product(s) already collected, "
+              f"{len([k for k in self.done if k.startswith('c')]):,} categor(ies) done")
+
+    def add_rows(self, rows: List[dict], slug: str, cid: int) -> int:
+        """Append the rows whose product is new; returns how many were new."""
+        fresh = []
+        for r in rows:
+            pid = r.get("product_id")
+            if pid and pid not in self.seen:
+                self.seen.add(pid)
+                r["site_category"], r["site_category_id"] = slug, cid
+                fresh.append(r)
+        if fresh:
+            pd.DataFrame(fresh).to_csv(self.rows_path, mode="a", header=not self.rows_path.exists(),
+                                       index=False, encoding="utf-8-sig")
+        return len(fresh)
+
+    def cover(self, unit: str, action: str, total=None, pages=None, rows: int = 0, note: str = "") -> None:
+        row = {"collected_at": collected_at(), "listing": unit, "action": action, "site_total": total,
+               "pages_read": pages, "new_products": rows, "note": note}
+        pd.DataFrame([row]).to_csv(self.cov_path, mode="a", header=not self.cov_path.exists(),
+                                   index=False, encoding="utf-8-sig")
+
+    async def _read_listing(self, slug: str, cid: int, label: str) -> Tuple[bool, dict, int]:
+        """Read one listing's pages and keep the new products. Returns (all pages read, info, new products)."""
+        rows: List[dict] = []
+        info: dict = {}
+        complete, new = False, 0
+        try:
+            complete = await _collect_listing(slug, f"{SITE}/{slug}", slug, None, rows, info)
+        finally:                                 # keeps the rows even when the run stops inside this listing
+            new = self.add_rows(rows, label, cid)
+        return complete, info, new
+
+    async def process_category(self, slug: str, cid: int, i: int, n: int) -> None:
+        key, base_key = f"c{cid}", f"base|c{cid}"
+        if key in self.done:
+            return
+        if self.units_run >= SITE_MAX_UNITS:
+            raise RunStopped(f"opened {SITE_MAX_UNITS:,} listings in one run — stopping (resume to continue)")
+        self.units_run += 1
+        print(f"\n📂 [{i}/{n}] {slug}  ({len(self.seen):,} products so far)")
+
+        if base_key in self.done:                              # its pages were read before; only the total is needed
+            text = await _get_text(f"{SITE}/{slug}", f"{slug} p1")
+            data = parse_listing_page(text) if text else None
+            if data is None:
+                self.cover(slug, "failed", note="page 1 could not be read on resume")
+                return
+            total, pages, new = int(to_number(data.get("total")) or 0), None, 0
+        else:
+            complete, info, new = await self._read_listing(slug, cid, slug)
+            if info.get("missing"):
+                self.cover(slug, "not found", note="404")
+                return
+            total, pages = info.get("total") or 0, info.get("pages")
+            if not complete:
+                self.cover(slug, "partial", total, pages, new, "stopped before the last page — read again on resume")
+                return
+            self._mark(base_key)
+
+        if total <= SITE_WINDOW_ITEMS:
+            self._mark(key)
+            self.cover(slug, "read", total, pages, new)
+            print(f"   ✅ {slug}: {new:,} new product(s), {total:,} on the site")
+            return
+
+        # More than the 138 readable pages show: only the first ~5,000 (the site's own order) are in. Split by brand.
+        if not self.split_by_brand:
+            self._mark(key)
+            self.cover(slug, "capped", total, pages, new, f"site counts {total:,}; only {SITE_WINDOW_ITEMS:,} are readable")
+            return
+        if self.combos is None:
+            self.combos = await _load_combos()
+        brands = self.combos.get(cid) or []
+        todo = [(bid, bslug) for bid, bslug in brands if f"b{bid}c{cid}" not in self.done]
+        print(f"   ✂️  the site counts {total:,} (only {SITE_WINDOW_ITEMS:,} readable) — {len(brands)} brand-in-category "
+              f"page(s) known, {len(todo)} to read")
+        added, failed, capped_units = new, 0, 0
+        for j, (bid, bslug) in enumerate(todo, 1):
+            if self.units_run >= SITE_MAX_UNITS:
+                raise RunStopped(f"opened {SITE_MAX_UNITS:,} listings in one run — stopping (resume to continue)")
+            self.units_run += 1
+            complete, binfo, bnew = await self._read_listing(bslug, cid, slug)
+            added += bnew
+            if binfo.get("missing"):
+                self.cover(bslug, "not found", note="404")
+            elif not complete:
+                failed += 1
+                self.cover(bslug, "partial", binfo.get("total"), binfo.get("pages"), bnew, "read again on resume")
+                continue
+            elif (binfo.get("total") or 0) > SITE_WINDOW_ITEMS:
+                capped_units += 1
+                self.cover(bslug, "capped", binfo.get("total"), binfo.get("pages"), bnew,
+                           f"site counts {binfo.get('total'):,} — only {SITE_WINDOW_ITEMS:,} readable")
+            self._mark(f"b{bid}c{cid}")
+            if j % 25 == 0:
+                print(f"   …{j}/{len(todo)} brand pages of {slug}, {len(self.seen):,} products so far")
+        note = f"{len(brands)} brand-in-category page(s); {capped_units} still capped; {failed} failed"
+        if not brands:
+            note = "no brand-in-category pages known for this category — only the first readable pages were taken"
+        action = "split by brand" if brands else "capped"
+        if not failed:
+            self._mark(key)
+        self.cover(slug, action if not failed else "partial", total, pages, added, note)
+        print(f"   ✅ {slug}: {added:,} new product(s) — {note}")
+
+    async def check_scope(self, categories: List[Tuple[str, int]]) -> None:
+        for i, (slug, cid) in enumerate(categories, 1):
+            await self.process_category(slug, cid, i, len(categories))
+
+    def finish(self) -> pd.DataFrame:
+        if not self.rows_path.exists():
+            print("   ⚠️  No data to save: trendyol_site")
+            return pd.DataFrame()
+        df = pd.read_csv(self.rows_path, dtype={c: str for c in ("product_id", "merchant_id", "barcode")})
+        if df.empty:
+            print("   ⚠️  No data to save: trendyol_site")
+            return pd.DataFrame()
+        df = df.drop_duplicates(subset=["product_id"]).reset_index(drop=True)
+        stamp = make_timestamp()
+        csv_path = Path(_out.output_dir) / f"trendyol_site_{stamp}.csv"
+        df.to_csv(csv_path, index=False, encoding="utf-8-sig")
+        xlsx_paths = write_xlsx_parts(df, _out.output_dir, f"trendyol_site_{stamp}", SITE_XLSX_ROWS, "trendyol")
+
+        cov_path, outcomes = None, ""
+        if self.cov_path.exists():
+            cov = pd.read_csv(self.cov_path)
+            cov["note"] = cov["note"].fillna("")
+            cov = cov.drop_duplicates(subset=["listing"], keep="last")          # a resumed run re-visits listings
+            outcomes = ", ".join(f"{k}: {v:,}" for k, v in cov["action"].value_counts().to_dict().items())
+            cov_path = Path(_out.output_dir) / f"trendyol_site_coverage_{stamp}.xlsx"
+            sanitize_for_excel(cov).to_excel(cov_path, index=False)
+            problems = cov[cov["action"].isin(["capped", "partial", "failed", "not found"])]
+            if len(problems):
+                print(f"\n⚠️  {len(problems):,} listing(s) are not complete (see the coverage file):")
+                for _, r in problems.head(15).iterrows():
+                    print(f"   • {r['listing']}: {r['action']} — {r['note']}")
+                if len(problems) > 15:
+                    print(f"   … and {len(problems) - 15:,} more")
+
+        print("\n" + "=" * 60)
+        print("✅ WHOLE-SITE FILE SAVED : trendyol_site")
+        print(f"📊 Distinct products    : {len(df):,}")
+        print(f"💾 CSV (everything)     : {csv_path}")
+        print(f"💾 XLSX                 : {len(xlsx_paths)} part(s) of ≤ {SITE_XLSX_ROWS:,} rows in {_out.output_dir}")
+        if cov_path:
+            print(f"🧭 Coverage             : {cov_path}")
+            print(f"   listings by outcome  : {outcomes}")
+        print("=" * 60)
+        return df
+
+
+async def run_whole_site(
+    scope: Optional[List[str]] = None,
+    split_by_brand: bool = True,
+    resume: Optional[bool] = None,
+) -> pd.DataFrame:
+    """A sweep over many Trendyol categories, driven by the site's own sitemaps.
+
+    scope          : what to cover — ["BEAUTY"] (BEAUTY_KEYWORDS matched on category slugs; the default),
+                     ["ALL"] (every one of the ~3,700 categories), or slugs / ids / URLs / keywords
+                     ("sampuan", "makyaj-x-c100", 100). One request lists the matches.
+    split_by_brand : a category showing more than 4,968 products is also read as its brand-in-category pages
+                     (from the combinations sitemaps, ~100 MB downloaded once, kept for a week)
+    resume         : True = continue an earlier run (finished categories / brand pages are skipped)
+
+    Honest size: this is NOT the whole catalogue (tens of millions of products; the site lets a listing be read
+    only to its 138th page). Each category yields up to ~5,000 products, a big one more through its brand pages;
+    the coverage file names every listing that stayed capped. Pages are 36 products, ~0.3 MB, 3–6 s apart:
+    a beauty sweep is many hours, ALL is weeks. Stop any time and resume. Trendyol's terms are reported to
+    forbid automated extraction without written consent — not read; check before using the data.
+    """
+    use_resume = RESUME_FROM_BACKUP if resume is None else resume
+    categories = await list_site_categories(scope or ["BEAUTY"])
+    if not categories:
+        print("❌ Whole site: no categories matched the scope (or the category sitemap could not be read).")
+        return pd.DataFrame()
+    stamp = make_timestamp()
+    list_path = Path(_out.output_dir) / f"trendyol_site_categories_{stamp}.csv"
+    pd.DataFrame(categories, columns=["slug", "category_id"]).to_csv(list_path, index=False, encoding="utf-8-sig")
+    crawl = _SiteCrawl(use_resume, split_by_brand)
+
+    print(f"\n🌐 Trendyol — SWEEP of {len(categories):,} categor(ies) (list saved: {list_path})")
+    print(f"   Brand split for big categories: {'yes' if split_by_brand else 'no'}.  Each finished category is saved —")
+    print("   press Ctrl+C or close the window at any time and continue later with 'resume'.")
+    try:
+        await crawl.check_scope(categories)
+    except RunStopped as e:
+        print(f"\n🛑 Stopped: {e}")
+        print("   Everything read so far is saved — run again and answer 'continue' to carry on from here.")
+    except Exception as e:
+        print(f"\n🛑 Stopped by unexpected error — saving what was collected: {where(e)}")
+        print("   Everything read so far is saved — run again and answer 'continue' to carry on from here.")
+    return crawl.finish()
 
 
 # ════════════════════════════════════════════════════════════════
@@ -579,12 +996,30 @@ def _cli() -> None:
     parser.add_argument("--detail", type=int, default=0,
                         help="also fetch details for the first N listed products (-1 = all)")
     parser.add_argument("--reviews", action="store_true", help="also save the reviews on those product pages")
+    parser.add_argument("--site", action="store_true",
+                        help="sweep many categories chosen by --scope (default BEAUTY) — hours to weeks, resumable")
+    parser.add_argument("--scope", default="BEAUTY",
+                        help="with --site / --list-categories: BEAUTY, ALL, or slugs / ids / keywords, comma separated")
+    parser.add_argument("--list-categories", action="store_true",
+                        help="only list the categories --scope matches (one request) and exit")
+    parser.add_argument("--no-brand-split", action="store_true",
+                        help="with --site: do not read big categories as brand-in-category pages")
+    parser.add_argument("--resume", action="store_true", help="with --site: continue the earlier sweep")
     args = parser.parse_args()
 
     def split(text: str) -> List[str]:
         return [s.strip() for s in text.split(",") if s.strip()]
 
     async def main():
+        if args.list_categories or args.site:
+            if args.list_categories:
+                found = await list_site_categories(split(args.scope))
+                for slug, cid in found:
+                    print(f"{cid}\t{slug}")
+                print(f"{len(found):,} categor(ies)")
+            else:
+                await run_whole_site(split(args.scope), split_by_brand=not args.no_brand_split, resume=args.resume)
+            return
         frames = []
         limit = args.max or None
         if args.categories:
@@ -601,6 +1036,7 @@ def _cli() -> None:
                 await run_product_reviews(df_product=subset)
         if not (args.categories or args.brands):
             parser.print_help()
+            print("\nSweep:  python -m scrapers.cloak_trendyol --list-categories --scope BEAUTY   (then)   --site --scope BEAUTY")
 
     asyncio.run(main())
 

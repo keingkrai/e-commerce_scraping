@@ -14,6 +14,9 @@ What it gives them
       - retries network errors / 5xx, and on a block (403 / 429 / challenge
         page) backs off, then stops the run after a few blocks — it never
         tries to get around one.
+  • BrowserClient — the same rules (robots.txt, pacing, block handling), but every page is
+      loaded in a real Chrome / Edge window driven by Playwright; for a site whose front
+      end answers browsers and not scripts (Namshi). It does not hide that it is automated.
   • Outputs — folders under ./data/<site>/…, checkpoints (.csv) and the final
     .xlsx, resume from a checkpoint, debug dumps.
   • small helpers (timestamps, Excel-safe text, error location).
@@ -85,6 +88,36 @@ def sanitize_for_excel(df: pd.DataFrame) -> pd.DataFrame:
             lambda v: ILLEGAL_CHARACTERS_RE.sub("", v)[:32000] if isinstance(v, str) else v
         )
     return df
+
+
+def _cell(v):
+    """pandas value → something openpyxl writes (numpy scalars unwrapped, NaN → empty)."""
+    if v is None:
+        return None
+    if hasattr(v, "item"):
+        v = v.item()
+    if isinstance(v, float) and v != v:
+        return None
+    return v
+
+
+def write_xlsx_parts(df: pd.DataFrame, folder: str, base: str, rows_per_part: int = 100_000,
+                     sheet_name: str = "data") -> List[Path]:
+    """df → <folder>/<base>_part1.xlsx, _part2.xlsx … of `rows_per_part` rows each, written row by row
+    (openpyxl write-only mode) so even 500,000 rows stay light on memory. Returns the paths."""
+    from openpyxl import Workbook
+    paths: List[Path] = []
+    for part, start in enumerate(range(0, len(df), rows_per_part), 1):
+        chunk = sanitize_for_excel(df.iloc[start:start + rows_per_part].copy())
+        wb = Workbook(write_only=True)
+        ws = wb.create_sheet(sheet_name)
+        ws.append(list(chunk.columns))
+        for row in chunk.itertuples(index=False, name=None):
+            ws.append([_cell(v) for v in row])
+        path = Path(folder) / f"{base}_part{part}.xlsx"
+        wb.save(path)
+        paths.append(path)
+    return paths
 
 
 _LD_RE = re.compile(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', re.S | re.I)
@@ -347,12 +380,15 @@ class PlainClient:
             self.session.cookies.set(name, value, domain=cookie_domain or None)
         self.blocks = 0
         self.robots_skipped = 0
+        self.fail_streak = 0              # pages in a row that could not be loaded at all (after the retries)
+        self.max_fail_streak = 4
         self._last_call: Dict[str, float] = {}
         self._robots: Dict[str, List[Tuple[str, str]]] = {}
 
     def reset_run(self) -> None:
         self.blocks = 0
         self.robots_skipped = 0
+        self.fail_streak = 0
 
     # ── robots.txt ─────────────────────────────────────────────
     async def _load_robots(self, origin: str) -> List[Tuple[str, str]]:
@@ -360,11 +396,13 @@ class PlainClient:
             return self._robots[origin]
         url = origin + "/robots.txt"
         last_problem = ""
+        no_answer = False        # the connection opened but the site never answered (timeout / reset)
         for attempt in range(1, 4):
             try:
-                resp = await asyncio.to_thread(self.session.get, url, timeout=self.timeout)
+                resp = await self._fetch(url)
             except requests.RequestException as e:
                 last_problem = f"{type(e).__name__}"
+                no_answer = isinstance(e, (requests.Timeout, requests.ConnectionError))
             else:
                 body = resp.text or ""
                 looks_html = body.lstrip()[:15].lower().startswith(("<!doctype", "<html"))
@@ -382,7 +420,21 @@ class PlainClient:
                 await asyncio.sleep(10 * attempt)
         raise RunStopped(
             f"can't read {url} ({last_problem}) — not fetching anything from that site without it; try again later"
+            + (self._no_answer_hint(url) if no_answer else "")
         )
+
+    def _no_answer_hint(self, url: str) -> str:
+        return (f"\n   ℹ️  The connection opens but {urlsplit(url).netloc} never answers this program. If a browser opens "
+                f"the same address fine, that site's front end is not serving non-browser clients from this network "
+                f"(check with:  curl.exe -I {url} ) — retrying will not help, and this tool does not imitate a "
+                f"browser to get around that.")
+
+    async def _fetch(self, url: str, headers: Optional[dict] = None):
+        """One GET — the only place that touches the network (BrowserClient replaces it)."""
+        return await asyncio.to_thread(self.session.get, url, headers=headers, timeout=self.timeout)
+
+    async def aclose(self) -> None:
+        """Release what the client holds open (nothing for plain requests)."""
 
     async def allowed(self, url: str) -> bool:
         parts = urlsplit(url)
@@ -426,14 +478,13 @@ class PlainClient:
         while True:
             await self._pause(host)
             try:
-                resp = await asyncio.to_thread(
-                    self.session.get, url, headers=headers, timeout=self.timeout
-                )
+                resp = await self._fetch(url, headers)
             except requests.RequestException as e:
                 self._last_call[host] = time.monotonic()
                 failures += 1
                 if failures > self.retries:
                     print(f"   ⚠️  {what}: network error, giving up — {type(e).__name__}")
+                    self._gave_up(host)
                     return None
                 wait = 8 * failures
                 print(f"   ⚠️  {what}: network error ({type(e).__name__}) — retrying in {wait}s")
@@ -456,9 +507,190 @@ class PlainClient:
                 failures += 1
                 if failures > self.retries:
                     print(f"   ⚠️  {what}: server error HTTP {resp.status_code}, giving up.")
+                    self._gave_up(host)
                     return None
                 wait = 10 * failures
                 print(f"   ⚠️  {what}: server error HTTP {resp.status_code} — retrying in {wait}s")
                 await asyncio.sleep(wait)
                 continue
+            self.fail_streak = 0
             return resp
+
+    def _gave_up(self, host: str) -> None:
+        """A page that could not be loaded at all. Several in a row means the site has stopped answering us —
+        stop the run instead of retrying hundreds of listings (and say so)."""
+        self.fail_streak += 1
+        if self.fail_streak >= self.max_fail_streak:
+            raise RunStopped(f"{self.fail_streak} pages in a row could not be loaded — {host} seems to have stopped "
+                             f"answering this program; stopping instead of trying on. Everything read so far is saved.")
+
+
+# ════════════════════════════════════════════════════════════════
+# Browser client (for sites whose front end answers browsers but not scripts)
+# ════════════════════════════════════════════════════════════════
+class BrowserFetchError(requests.RequestException):
+    """A page could not be loaded in the browser (network error, crashed page …)."""
+
+
+class BrowserTimeout(requests.Timeout):
+    """The browser gave up waiting for a page."""
+
+
+class BrowserResponse:
+    """The small part of requests.Response the scrapers use."""
+
+    def __init__(self, status_code: int, text: str, url: str = "", headers: Optional[dict] = None):
+        self.status_code = int(status_code)
+        self.text = text or ""
+        self.url = url
+        self.headers = headers or {}
+
+    @property
+    def content(self) -> bytes:
+        return self.text.encode("utf-8")
+
+    @property
+    def ok(self) -> bool:
+        return self.status_code < 400
+
+    def json(self):
+        import json
+        return json.loads(self.text)
+
+
+class BrowserClient(PlainClient):
+    """PlainClient's robots.txt check, pacing, retries and block handling — but every page is loaded in a real
+    Chrome (or Edge) window driven by Playwright, the way a person's browser would load it.
+
+    Why it exists: some sites accept a script's connection and then never answer (Namshi, checked 2026-12-14),
+    while a person's browser is served. Nothing here hides that the browser is automated: no stealth patches, no
+    changed User-Agent or headers, `navigator.webdriver` stays true. The page's own scripts run, and the window
+    stays open while the next pause runs. If a site answers with a block or a challenge page, the run backs off
+    and stops — a person has to deal with it; nothing here solves CAPTCHAs or starts a fresh session to get past one.
+
+    What it did NOT fix (Namshi, 2026-12-14): the first one or two page loads of a session are served (robots.txt,
+    one listing), then every further load — any path, even after waiting 90 s — fails with
+    net::ERR_HTTP2_PROTOCOL_ERROR; a headless Chrome is refused from the very first request. The site's front end
+    is telling automated browsers apart from people, and this class does not work around that. The run stops
+    after a few such failures in a row (max_fail_streak) instead of trying on.
+    Only images / media / fonts are not downloaded (block_assets) — less traffic for the site and for you.
+    `headers` / `cookies` given to PlainClient have no effect here: the browser sends its own.
+    robots.txt groups are still matched against this tool's own name (DEFAULT_USER_AGENT).
+    Close it with `await client.aclose()`; it starts again by itself on the next request.
+    """
+
+    NAV_TIMEOUT_MS = 60_000
+    RECYCLE_PAGE_EVERY = 300          # open a fresh tab every N page loads (keeps a very long run light)
+    _CLOSED_MARKS = ("has been closed", "target closed", "browser closed", "connection closed")
+
+    def __init__(self, outputs: Outputs, headless: bool = False, block_assets: bool = True,
+                 channel: Optional[str] = None, **kwargs):
+        super().__init__(outputs, **kwargs)
+        self.headless = headless
+        self.block_assets = block_assets
+        self.channel = (channel or os.environ.get("SCRAPER_BROWSER_CHANNEL", "")).strip() or None
+        self.channel_used = ""
+        self._pw = None
+        self._browser = None
+        self._context = None
+        self._page = None
+        self._navs = 0
+
+    def _no_answer_hint(self, url: str) -> str:
+        return (f"\n   ℹ️  The browser could not load {urlsplit(url).netloc} (timeout / network error). Check that "
+                f"{url} opens in a normal browser window on this network, then run again.")
+
+    # ── browser life cycle ─────────────────────────────────────
+    @staticmethod
+    async def _route(route) -> None:
+        try:
+            if route.request.resource_type in ("image", "media", "font"):
+                await route.abort()
+            else:
+                await route.continue_()
+        except Exception:                 # the page moved on while the request was being handled
+            pass
+
+    async def _launch(self) -> None:
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError as e:
+            raise RunStopped("Playwright is not installed (pip install playwright) — this site is read through a "
+                             "browser") from e
+        pw = await async_playwright().start()
+        tries = [self.channel] if self.channel else ["chrome", "msedge", None]
+        browser, last = None, None
+        for ch in tries:
+            try:
+                opts = {"headless": self.headless}
+                if ch:
+                    opts["channel"] = ch
+                browser = await pw.chromium.launch(**opts)
+                self.channel_used = ch or "chromium"
+                break
+            except Exception as e:
+                last = e
+        if browser is None:
+            await pw.stop()
+            raise RunStopped(f"could not start a browser (tried {', '.join(c or 'bundled chromium' for c in tries)}): "
+                             f"{str(last).splitlines()[0][:160] if last else ''}")
+        self._pw, self._browser = pw, browser
+        self._context = await browser.new_context()
+        if self.block_assets:
+            await self._context.route("**/*", self._route)
+        await self._new_page()
+        mode = "hidden (headless)" if self.headless else "visible window — leave it open, minimising is fine"
+        print(f"   🌐 Browser started: {self.channel_used} {browser.version}, {mode}")
+
+    async def _new_page(self) -> None:
+        old = self._page
+        self._page = await self._context.new_page()
+        if old is not None:
+            try:
+                await old.close()
+            except Exception:
+                pass
+
+    async def aclose(self) -> None:
+        for closer in (self._context, self._browser):
+            if closer is not None:
+                try:
+                    await closer.close()
+                except Exception:
+                    pass
+        if self._pw is not None:
+            try:
+                await self._pw.stop()
+            except Exception:
+                pass
+        self._pw = self._browser = self._context = self._page = None
+
+    def _check_alive(self, message: str = "") -> None:
+        """The person closed the window → stop the run; do not open it again behind their back."""
+        gone = (self._page is None or self._page.is_closed() or not self._browser.is_connected()
+                or any(m in message.lower() for m in self._CLOSED_MARKS))
+        if gone:
+            raise RunStopped("the browser window was closed — stopping (everything read so far is saved)")
+
+    # ── one page ───────────────────────────────────────────────
+    async def _fetch(self, url: str, headers: Optional[dict] = None) -> BrowserResponse:
+        if self._browser is None:
+            await self._launch()
+        elif self._navs and self._navs % self.RECYCLE_PAGE_EVERY == 0:
+            await self._new_page()
+        self._navs += 1
+        from playwright.async_api import Error as PwError, TimeoutError as PwTimeout
+        try:
+            resp = await self._page.goto(url, wait_until="domcontentloaded", timeout=self.NAV_TIMEOUT_MS)
+            if resp is None:
+                raise BrowserFetchError(f"no response for {url}")
+            text = await resp.text()
+            return BrowserResponse(resp.status, text, resp.url, dict(resp.headers))
+        except PwTimeout as e:
+            self._check_alive(str(e))
+            raise BrowserTimeout(str(e).splitlines()[0][:200]) from e
+        except PwError as e:
+            self._check_alive(str(e))
+            if "crash" in str(e).lower():
+                await self._new_page()
+            raise BrowserFetchError(str(e).splitlines()[0][:200]) from e

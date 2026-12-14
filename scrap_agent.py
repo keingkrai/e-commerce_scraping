@@ -48,11 +48,15 @@ Supported platforms  (from the JSON memory file):
                                   top 100 trending videos → action 9
                                   (all need a logged-in session — action 0 first)
   • PChome 24h (TW), Namshi (UAE) and Trendyol (TR) (manual mode only): plain HTTP,
-                                  no browser or login, robots.txt read and obeyed.
+                                  no login, robots.txt read and obeyed (Namshi tells automated
+                                  clients from people: its pages open in a real Chrome window,
+                                  and on the developer's PC it still refused after 1–2 pages).
                                   PChome: keyword search (1), brands (2), details (3),
                                   reviews (4, ≤10 per product). Namshi: brands (2), details (3),
-                                  categories (6). Trendyol: brand-category pages (2), details (3),
-                                  reviews (4, ≤20 per product), categories (6). Namshi and Trendyol
+                                  categories (6; ALL = the whole storefront, many hours,
+                                  resumable). Trendyol: brand-category pages (2), details (3),
+                                  reviews (4, ≤20 per product), categories (6; BEAUTY /
+                                  ALL = sweep many categories). Namshi and Trendyol
                                   have no keyword search (their robots.txt disallows it)
   • Noon (UAE, manual mode only): plain HTTP like the three above; brands (2),
                                   details (3), reviews (4, ≤5 per product),
@@ -272,10 +276,13 @@ STEPS = {
             "      Lemon8: posts from feed tabs (default บิวตี้) — the feed is an\n"
             "                 endless recommended stream, so you set how many posts (likes,\n"
             "                 author, text preview; add action 3 for views/saves/hashtags)\n"
-            "      Namshi: category codes like women-beauty-skincare (or URLs) — each page\n"
-            "                 holds 500 products at most, so sub-categories are followed too\n"
+            "      Namshi: category codes like women-beauty-skincare (or URLs) — 500 products\n"
+            "                 per listing, so sub-categories are followed too; ALL = the whole\n"
+            "                 storefront (hundreds of thousands of products, many hours, resumable)\n"
             "      Trendyol: presets kozmetik / cilt-bakimi, slugs like cilt-bakimi-x-c85, or\n"
-            "                 category URLs — 36 per page, set a product limit (huge categories)\n"
+            "                 category URLs — 36 per page, ~5,000 readable per category (138 pages);\n"
+            "                 BEAUTY / ALL = sweep many categories from the site's sitemap, big ones\n"
+            "                 split into brand pages (hours to weeks, resumable)\n"
             "      Noon: presets skincare / makeup / …, category paths or URLs — 50 per page,\n"
             "                 2,500 per listing, so sub-categories of bigger ones are read too"
         ),
@@ -570,6 +577,86 @@ async def _run_watsons_all_brands() -> Optional[pd.DataFrame]:
     return await watsons.run_all_brands(
         detail=detail, only=only or None, max_brands=max_brands, resume=resume,
     )
+
+
+async def _run_namshi_whole_site() -> Optional[pd.DataFrame]:
+    """Ask the whole-site options, then run namshi.run_whole_site()."""
+    print("\nNamshi WHOLE-SITE mode: every product of the UAE storefront, read from the public listing pages.")
+    print("⚠️  Namshi's front end tells automated clients from people. Pages are loaded in a real Chrome window")
+    print("(Playwright; it must stay open — minimising is fine, closing it stops the run) and nothing is disguised.")
+    print("In the last test on the developer's PC (2026-12-14) it served only the first page or two and then refused")
+    print("the session, so a long run could not get through; the run stops after a few unanswered pages and keeps")
+    print("what it has. It may work on another network.")
+    print("It is big — women-clothing alone shows ~159,000 products, kids ~65,000, home ~23,000 — at ~60 per")
+    print("page, ~1.8 MB per page, 3–5 s apart: expect MANY hours (likely over a day) and several GB of traffic")
+    print("for everything. Every listing is saved as soon as it is read, so you can stop (Ctrl+C) and continue.")
+    print("A listing the site counts above ~10,000 is split into sub-categories, then brands; whatever still")
+    print("cannot be read in full is listed in the coverage file. Price / sales tags are as of each page's moment.")
+    if safe_input("\nTry anyway? (y/n) [default: n]: ", default="n").strip().lower() not in ("y", "yes"):
+        print("   Cancelled — nothing was collected.")
+        return None
+    print(f"Departments: {', '.join(namshi.SITE_SEEDS)}")
+    only = get_list_input("Only these departments (e.g. women-beauty , men-beauty; Enter = all):")
+
+    verify = safe_input(
+        "\nAfterwards check every brand on the brand index for products the category split missed? (y/n) [default: y]\n"
+        "  (about 1,600 extra requests ≈ 2 hours; any brand with a gap is read in full): ",
+        default="y",
+    ).strip().lower() in ("", "y", "yes")
+
+    resume = False
+    saved = namshi.site_checkpoint_summary()
+    if saved:
+        print(f"\n💾 Earlier whole-site run from {saved['last_collected']}: {saved['listings_done']:,} listing(s) done, "
+              f"{saved['products']:,} product(s)")
+        resume = safe_input(
+            "Continue from it and skip those listings? (y/n) [default: y]: ", default="y"
+        ).strip().lower() in ("", "y", "yes")
+
+    return await namshi.run_whole_site(seeds=only or None, verify_brands=verify, resume=resume)
+
+
+async def _run_trendyol_sweep(default_scope: List[str]) -> Optional[pd.DataFrame]:
+    """Ask the sweep options, show what the scope matches, then run trendyol.run_whole_site()."""
+    print("\nTrendyol SWEEP mode: many categories in one go, chosen from Trendyol's own sitemap of ~3,700 categories.")
+    print("It is NOT the whole catalogue (tens of millions of products): the site lets a category be read only to its")
+    print("138th page (~5,000 products). A category showing more is also read as its brand-in-category pages.")
+    print("Pages are 36 products, 3–6 s apart — a beauty sweep takes many hours, ALL takes weeks; every finished")
+    print("category is saved, so you can stop (Ctrl+C) and continue. Trendyol's terms are reported to forbid automated")
+    print("extraction without written consent (not read by this tool) — check them before using the data.")
+    print("\nScope:  BEAUTY = beauty / personal-care words in the category names (makyaj, cilt-bakim, sac-bakim, parfum, …)")
+    print("        ALL    = every category        or words / slugs / ids, e.g.  sampuan , makyaj-x-c100 , 100")
+    scope = get_list_input(f"Scope [Enter = {', '.join(default_scope)}]:") or list(default_scope)
+
+    matched = await trendyol.list_site_categories(scope)
+    if not matched:
+        print("❌ Nothing matched (or the category sitemap could not be read).")
+        return None
+    print(f"\n{len(matched):,} categor(ies) match {', '.join(scope)}; the first ones:")
+    for slug, cid in matched[:30]:
+        print(f"   {cid:>7}  {slug}")
+    if len(matched) > 30:
+        print(f"   … and {len(matched) - 30:,} more (the full list is saved when the run starts)")
+    if safe_input(f"\nSweep these {len(matched):,} categories? (y/n) [default: n]: ", default="n").strip().lower() not in ("y", "yes"):
+        print("   Cancelled — nothing was collected.")
+        return None
+
+    split = safe_input(
+        "Read a category that shows more than 4,968 products as its brand-in-category pages too? (y/n) [default: y]\n"
+        "  (downloads ~100 MB of sitemaps once; many more pages, but reaches beyond the first ~5,000): ",
+        default="y",
+    ).strip().lower() in ("", "y", "yes")
+
+    resume = False
+    saved = trendyol.site_checkpoint_summary()
+    if saved:
+        print(f"\n💾 Earlier sweep from {saved['last_collected']}: {saved['listings_done']:,} categor(ies) done, "
+              f"{saved['products']:,} product(s)")
+        resume = safe_input(
+            "Continue from it and skip those categories? (y/n) [default: y]: ", default="y"
+        ).strip().lower() in ("", "y", "yes")
+
+    return await trendyol.run_whole_site(scope, split_by_brand=split, resume=resume)
 
 
 def _ask_resume(scraper, site: str, kind: str) -> bool:
@@ -1723,35 +1810,57 @@ async def run_manual_pipeline() -> None:
         elif action == 6 and platform == "namshi":
             print("\nNamshi categories: the code after /uae-en/ in the address bar, e.g.")
             print("  women-beauty-skincare , women-beauty-makeup , men-beauty — or the full URL.")
-            print("A listing stops at 500 products, so each category's sub-categories are opened too")
-            print("(2 levels, 40 pages at most per category) and every product keeps its deepest category.")
-            categories = get_list_input("Category code(s) / URL(s):")
+            print("Each listing reads its first 9 pages (500 products), so each category's sub-categories are")
+            print("opened too (2 levels, 40 pages at most per category) and every product keeps its deepest category.")
+            print("Type ALL for the WHOLE storefront (every department; many hours, resumable).")
+            categories = get_list_input("Category code(s) / URL(s) / ALL:")
             if not categories:
                 print("❌ No categories provided. Skipping.")
                 continue
-            expand = safe_input("Follow sub-categories? (y/n) [default: y]: ", default="y").strip().lower() in ("", "y", "yes")
-            limit = _ask_int("Max products per category (0 = all)", 0, 0, 100000)
-            if not context_label:
-                context_label = _label_from_targets(categories)
-            resume = _ask_resume(namshi, "Namshi", "listing")
-            collected_df = await namshi.run_category_products(
-                categories, max_products_per_target=limit or None, expand=expand, resume=resume)
-            df_shop = collected_df
+            if _is_all_brands_request(categories):
+                collected_df = await _run_namshi_whole_site()
+                if collected_df is None or collected_df.empty:
+                    print("❌ No Namshi products collected. Skipping.")
+                    continue
+                if not context_label:
+                    context_label = "whole_site"
+                df_shop = collected_df
+            else:
+                expand = safe_input("Follow sub-categories? (y/n) [default: y]: ", default="y").strip().lower() in ("", "y", "yes")
+                limit = _ask_int("Max products per category (0 = all)", 0, 0, 100000)
+                if not context_label:
+                    context_label = _label_from_targets(categories)
+                resume = _ask_resume(namshi, "Namshi", "listing")
+                collected_df = await namshi.run_category_products(
+                    categories, max_products_per_target=limit or None, expand=expand, resume=resume)
+                df_shop = collected_df
 
         # ── Action 6 : Category Products (Trendyol) ───────────────────────────
         elif action == 6 and platform == "trendyol":
             print(f"\nTrendyol categories — presets: {', '.join(trendyol.CATEGORY_PRESETS)}  (kozmetik = all beauty,")
             print("cilt-bakimi = skincare), or a slug / URL like cilt-bakimi-x-c85 copied from the site.")
             print("Listings run 36 products per page in the site's default order (the 'rank' column keeps it);")
-            print("'kozmetik' alone has 378,000+ items, so set a limit (~4 s per page).")
-            categories = get_list_input("Category preset(s) / slug(s) / URL(s) [Enter = cilt-bakimi]:") or ["cilt-bakimi"]
-            limit = _ask_int("Max products per category (0 = until the listing ends)", 360, 0, 1000000)
-            if not context_label:
-                context_label = _label_from_targets(categories)
-            resume = _ask_resume(trendyol, "Trendyol", "listing")
-            collected_df = await trendyol.run_category_products(
-                categories, max_products_per_target=limit or None, resume=resume)
-            df_shop = collected_df
+            print("'kozmetik' alone counts ~376,000 items (the page says 100.000+), but the site only lets a category be read to page 138 (~5,000),")
+            print("so set a limit if you want fewer (~4 s per page).")
+            print("Type BEAUTY (beauty / personal-care categories) or ALL (every category) to SWEEP many categories at once.")
+            categories = get_list_input("Category preset(s) / slug(s) / URL(s) / BEAUTY / ALL [Enter = cilt-bakimi]:") or ["cilt-bakimi"]
+            sweep = [c for c in categories if c.strip().upper() in ("BEAUTY", "ALL", "*")]
+            if sweep:
+                collected_df = await _run_trendyol_sweep(["ALL"] if any(c.strip().upper() in ("ALL", "*") for c in sweep) else ["BEAUTY"])
+                if collected_df is None or collected_df.empty:
+                    print("❌ No Trendyol products collected. Skipping.")
+                    continue
+                if not context_label:
+                    context_label = "sweep"
+                df_shop = collected_df
+            else:
+                limit = _ask_int("Max products per category (0 = until the listing ends)", 360, 0, 1000000)
+                if not context_label:
+                    context_label = _label_from_targets(categories)
+                resume = _ask_resume(trendyol, "Trendyol", "listing")
+                collected_df = await trendyol.run_category_products(
+                    categories, max_products_per_target=limit or None, resume=resume)
+                df_shop = collected_df
 
         # ── Action 6 : Category Products (Noon) ───────────────────────────────
         elif action == 6 and platform == "noon":
