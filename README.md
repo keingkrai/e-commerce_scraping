@@ -55,7 +55,7 @@ Web_Scraping/
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
-copy .env.example .env      # แล้วใส่ OPEN_ROUTER_API
+copy .env.example .env      # ไม่บังคับ — ไม่ต้องใช้ API key (captcha ของ Shopee แก้เองในหน้าต่างเบราว์เซอร์)
 ```
 
 ## วิธีใช้
