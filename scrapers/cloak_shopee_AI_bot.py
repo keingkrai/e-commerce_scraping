@@ -4,23 +4,11 @@ import random
 import json
 import re
 import math
-import base64
-import io
 import pandas as pd
 import requests
-import numpy as np
-from openai import OpenAI
-import os
 from dotenv import load_dotenv
 
 load_dotenv()
-# Optional: PIL for local CV-based captcha solving (faster, free, no API cost)
-try:
-    from PIL import Image
-    _PIL_AVAILABLE = True
-except ImportError:
-    _PIL_AVAILABLE = False
-    print("⚠️  Pillow not installed. Local CV captcha solver disabled. Run: pip install Pillow numpy")
 
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
@@ -28,7 +16,6 @@ from typing import List, Optional
 from urllib.parse import quote, quote_plus
 from scrapers._browser import launch_persistent_context_async
 from pydantic import BaseModel, Field
-API_KEY =  os.environ.get("OPEN_ROUTER_API") or os.environ.get("OPENROUTER_API_KEY", "")
 
 # Windows-specific fix to prevent "I/O operation on closed pipe" tracebacks
 if sys.platform == 'win32':
@@ -604,20 +591,6 @@ async def _is_captcha_detected(page) -> bool:
         pass
     return False
 
-_OPENROUTER_CLIENT = OpenAI(
-    base_url="https://openrouter.ai/api/v1",
-    api_key=API_KEY,
-)
-_OPENROUTER_EXTRA_HEADERS = {
-    "HTTP-Referer": "http://localhost:3000",
-    "X-Title": "GIC Dept-Wide Auditor & Orchestrator",
-    "X-OpenRouter-Extra-Headers": '{"provider": {"data_collection": "deny"}}',
-}
-
-# ── Vision model (fallback when local CV can't find gap) ──────────
-# Only used if Pillow/numpy are unavailable OR local CV confidence is low.
-_CAPTCHA_MODEL = "google/gemini-2.5-flash-image"   # fallback: "openai/gpt-4o"
-
 # ════════════════════════════════════════════════════════════════
 # Captcha DOM constants — derived from live HTML analysis
 # ════════════════════════════════════════════════════════════════
@@ -644,176 +617,9 @@ _CAPTCHA_MODEL = "google/gemini-2.5-flash-image"   # fallback: "openai/gpt-4o"
 #   • After solving: #sliderContainer translateX == gap_left_x.
 #   • The "refresh" button has aria-label="ดูรูปภาพใหม่" (class XAny99).
 #
-_CAPTCHA_ROOT_SELECTORS = [
-    "#NEW_CAPTCHA",
-    "#captcha-verify",
-    "#shopee-captcha-root",
-    ".shopee-captcha",
-    "div.captcha__image",
-    "div.verify-wrap",
-    "[class*='captcha-dialog']",
-    "[id*='captcha-container']",
-]
-
 _SLIDER_KEYWORDS = ["slide", "drag", "slider", "puzzle", "jigsaw", "เลื่อน", "ลาก"]
 _ROTATE_KEYWORDS = ["rotat", "turn", "หมุน"]
 _CLICK_KEYWORDS  = ["click", "select", "tap", "กด", "เลือก"]
-
-
-# ════════════════════════════════════════════════════════════════
-# Local CV solver  (Pillow + numpy, no API cost, fast & accurate)
-# ════════════════════════════════════════════════════════════════
-
-def _cv_find_gap_x(bg_b64: str, piece_b64: str) -> int | None:
-    """
-    Given base64-encoded background (JPEG 280×150) and puzzle piece (PNG 103×103 RGBA),
-    return the LEFT-EDGE x-coordinate of where the piece fits in the background.
-
-    Strategy:
-      1. Build an outline mask from the piece's alpha channel (border pixels of shape).
-      2. Slide this outline mask over the background's edge map.
-      3. The position with maximum edge-correlation is the gap.
-
-    Returns None if Pillow/numpy are unavailable or any error occurs.
-    """
-    if not _PIL_AVAILABLE:
-        return None
-    try:
-        bg_img   = Image.open(io.BytesIO(base64.b64decode(bg_b64))).convert('RGB')
-        piece_img = Image.open(io.BytesIO(base64.b64decode(piece_b64))).convert('RGBA')
-
-        bw, bh = bg_img.size      # 280 × 150
-        pw, ph = piece_img.size   # 103 × 103
-
-        # ── Background grayscale & edge map ───────────────────────
-        bg_gray = np.array(bg_img.convert('L'), dtype=np.float32)
-
-        # Simple Sobel-like edge magnitude using numpy (no scipy needed)
-        ky = np.array([[-1,0,1],[-2,0,2],[-1,0,1]], dtype=np.float32)
-        kx = ky.T
-        from numpy.lib.stride_tricks import sliding_window_view
-        # Pad by 1
-        bg_pad = np.pad(bg_gray, 1, mode='edge')
-        # Manual convolution via sliding window for the 3×3 Sobel
-        windows = sliding_window_view(bg_pad, (3, 3))  # shape: (H, W, 3, 3)
-        gx = (windows * kx).sum(axis=(-1, -2))
-        gy = (windows * ky).sum(axis=(-1, -2))
-        bg_edges = np.hypot(gx, gy).astype(np.float32)
-
-        # ── Piece outline mask ─────────────────────────────────────
-        piece_alpha = np.array(piece_img)[:, :, 3].astype(np.float32)
-        mask = (piece_alpha > 50).astype(np.float32)
-
-        # Outline = dilation − original  (1-px border of the opaque shape)
-        # Simple max-pool dilation with a 3×3 kernel
-        from numpy.lib.stride_tricks import sliding_window_view as swv
-        mask_pad = np.pad(mask, 1, mode='constant', constant_values=0)
-        dilated  = swv(mask_pad, (3, 3)).max(axis=(-1, -2))
-        outline  = (dilated - mask).clip(0, 1)
-
-        outline_sum = outline.sum()
-        if outline_sum == 0:
-            return None
-
-        # ── Slide outline over BG edges ───────────────────────────
-        max_x  = bw - pw      # last valid left edge
-        max_y  = bh - ph      # last valid top edge
-
-        best_score = -1.0
-        best_x     = 0
-
-        # We know the piece Y comes from translateY in the DOM, but we don't have
-        # that value here — scan a Y range instead (usually 20-80px from top).
-        y_search_min = max(0,  20)
-        y_search_max = min(max_y, bh - ph)
-
-        for y in range(y_search_min, y_search_max + 1, 2):
-            for x in range(0, max_x + 1, 1):
-                region = bg_edges[y: y + ph, x: x + pw]
-                if region.shape != outline.shape:
-                    continue
-                score = float((region * outline).sum()) / outline_sum
-                if score > best_score:
-                    best_score = score
-                    best_x = x
-
-        print(f"   🔬 [CV] gap_left_x={best_x}  (edge-correlation score={best_score:.2f})")
-        return best_x
-
-    except Exception as e:
-        print(f"   ⚠️ [CV] Local solver error: {e}")
-        return None
-
-
-async def _extract_captcha_images(page) -> tuple[str | None, str | None]:
-    """
-    Extract base64 strings for the background image and puzzle piece from the DOM.
-    Returns (bg_b64, piece_b64) or (None, None) on failure.
-
-    Uses the confirmed selectors from HTML analysis:
-      Background : img.DfwepB  (src="data:image/…;base64,…")
-      Piece      : #puzzleImgComponent (src="data:image/…;base64,…")
-    """
-    try:
-        result = await page.evaluate("""() => {
-            // Background image
-            let bgB64 = null;
-            const bgImg = document.querySelector('img.DfwepB') ||
-                          document.querySelector('#puzzleContainer img') ||
-                          document.querySelector('#NEW_CAPTCHA img:not(#puzzleImgComponent)');
-            if (bgImg && bgImg.src && bgImg.src.startsWith('data:')) {
-                bgB64 = bgImg.src.split(',')[1];
-            }
-
-            // Puzzle piece
-            let pieceB64 = null;
-            const pieceImg = document.querySelector('#puzzleImgComponent') ||
-                             document.querySelector('#puzzleContainer img');
-            if (pieceImg && pieceImg.src && pieceImg.src.startsWith('data:')) {
-                pieceB64 = pieceImg.src.split(',')[1];
-            }
-
-            return { bgB64, pieceB64 };
-        }""")
-        return result.get('bgB64'), result.get('pieceB64')
-    except Exception as e:
-        print(f"   ⚠️ [CAPTCHA] Could not extract images from DOM: {e}")
-        return None, None
-
-
-async def _get_slider_handle_page_coords(page) -> tuple[float, float] | None:
-    """
-    Return the (page_x, page_y) center of the slider drag handle (#sliderContainer).
-    Falls back to searching the track bar if the ID is missing.
-    """
-    try:
-        result = await page.evaluate("""() => {
-            // Primary: #sliderContainer
-            let el = document.getElementById('sliderContainer');
-
-            // Fallback: first element whose class contains 'slider' inside the captcha
-            if (!el) {
-                const root = document.getElementById('NEW_CAPTCHA') || document.body;
-                el = root.querySelector('[class*="slider"]') ||
-                     root.querySelector('[class*="drag"]') ||
-                     root.querySelector('[class*="handle"]');
-            }
-            if (!el) return null;
-
-            const rect = el.getBoundingClientRect();
-            return {
-                x: rect.left + rect.width  / 2,
-                y: rect.top  + rect.height / 2,
-                width: rect.width,
-                height: rect.height
-            };
-        }""")
-        if result:
-            return result['x'], result['y']
-        return None
-    except Exception as e:
-        print(f"   ⚠️ [CAPTCHA] Could not locate slider handle: {e}")
-        return None
 
 
 # ════════════════════════════════════════════════════════════════
@@ -859,18 +665,6 @@ async def _classify_captcha_type(page) -> str:
     return "unknown"
 
 
-async def _find_captcha_root(page):
-    """Return first visible captcha root element, or None."""
-    for sel in _CAPTCHA_ROOT_SELECTORS:
-        try:
-            el = await page.query_selector(sel)
-            if el and await el.is_visible():
-                return el
-        except Exception:
-            continue
-    return None
-
-
 async def _wait_for_captcha_widget(page, timeout_ms: int = 15000) -> bool:
     """
     Wait until the captcha widget has both images loaded in the DOM.
@@ -913,153 +707,6 @@ async def _wait_for_captcha_widget(page, timeout_ms: int = 15000) -> bool:
     return False
 
 
-# ════════════════════════════════════════════════════════════════
-# Main solver: local CV  +  AI vision fallback
-# ════════════════════════════════════════════════════════════════
-
-async def _ai_solve_slider_captcha(page) -> bool:
-    """
-    Solve one slider captcha challenge.
-
-    Solving order:
-      1. LOCAL CV (Pillow+numpy) — extract BG + piece from DOM, run edge-
-         correlation template matching → pixel-accurate gap_x, zero API cost.
-      2. AI VISION fallback — if CV fails or returns implausible distance,
-         take a full screenshot and ask claude-3.5-sonnet for coordinates.
-
-    After getting gap_left_x:
-      • Locate #sliderContainer bounding box for the actual page coordinates.
-      • Execute a human-like smoothstep drag of gap_left_x pixels.
-      • Returns True if _is_captcha_detected returns False afterward.
-    """
-    gap_left_x: int | None = None
-
-    # ── Step 1: Local CV ──────────────────────────────────────────
-    bg_b64, piece_b64 = await _extract_captcha_images(page)
-    if bg_b64 and piece_b64:
-        gap_left_x = _cv_find_gap_x(bg_b64, piece_b64)
-    else:
-        print("   ⚠️ [CAPTCHA CV] Could not extract images — falling back to AI vision")
-
-    # ── Step 2: AI vision fallback ────────────────────────────────
-    if gap_left_x is None or not (10 <= gap_left_x <= 260):
-        print(f"   🔄 [CAPTCHA] Local CV gap_x={gap_left_x} — using AI vision fallback")
-        try:
-            # Take a widget-scoped screenshot
-            captcha_el = await _find_captcha_root(page)
-            if captcha_el:
-                try:
-                    await captcha_el.scroll_into_view_if_needed()
-                    await page.wait_for_timeout(300)
-                    shot_bytes = await captcha_el.screenshot()
-                except Exception:
-                    shot_bytes = await page.screenshot()
-            else:
-                shot_bytes = await page.screenshot()
-
-            img_b64_shot = base64.standard_b64encode(shot_bytes).decode()
-            prompt = (
-                "You are analysing a Shopee slider CAPTCHA screenshot.\n\n"
-                "Layout:\n"
-                "  • Background image: ~280 px wide, ~150 px tall.\n"
-                "  • A puzzle-piece shaped GAP/HOLE exists somewhere in the background.\n"
-                "  • Below the background is a slider TRACK (280 px wide).\n"
-                "  • A small puzzle piece / arrow handle sits at the LEFT of the track.\n\n"
-                "Your task:\n"
-                "  gap_left_x — the X pixel of the LEFT EDGE of the gap (NOT its center).\n"
-                "  handle_y   — Y pixel of the CENTER of the drag handle.\n\n"
-                "Rules:\n"
-                "  • gap_left_x is the number of pixels the handle must be dragged.\n"
-                "  • gap_left_x is normally between 50 and 240.\n"
-                "  • The GAP looks darker / shadowed compared to the surroundings.\n\n"
-                "Reply ONLY with valid JSON (no markdown):\n"
-                '{"gap_left_x": <int>, "handle_y": <int>}\n\n'
-                "If you cannot identify the elements with confidence:\n"
-                '{"gap_left_x": null, "handle_y": null}'
-            )
-            response = _OPENROUTER_CLIENT.chat.completions.create(
-                extra_headers=_OPENROUTER_EXTRA_HEADERS,
-                extra_body={},
-                model=_CAPTCHA_MODEL,
-                max_tokens=64,
-                messages=[{
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64_shot}"}},
-                        {"type": "text", "text": prompt},
-                    ],
-                }],
-            )
-            raw = response.choices[0].message.content.strip()
-            raw = re.sub(r"^```[a-z]*\s*|\s*```$", "", raw, flags=re.MULTILINE).strip()
-            coords = json.loads(raw)
-            ai_x = coords.get("gap_left_x")
-            ai_y = coords.get("handle_y")
-            if ai_x is not None and 10 <= int(ai_x) <= 260:
-                gap_left_x = int(ai_x)
-                print(f"   🤖 [CAPTCHA AI] gap_left_x={gap_left_x}  handle_y={ai_y}")
-            else:
-                print(f"   ⚠️ [CAPTCHA AI] AI returned implausible gap_left_x={ai_x}")
-                return False
-        except Exception as e:
-            print(f"   ⚠️ [CAPTCHA AI] Vision call failed: {e}")
-            return False
-
-    drag_distance = gap_left_x
-    print(f"   📐 [CAPTCHA] drag_distance={drag_distance}px")
-
-    # ── Step 3: Locate handle on page & execute drag ──────────────
-    try:
-        handle_coords = await _get_slider_handle_page_coords(page)
-        if handle_coords is None:
-            print("   ⚠️ [CAPTCHA] Could not locate #sliderContainer on page")
-            return False
-
-        hx, hy = handle_coords
-        print(f"   🖱️  [CAPTCHA] Handle page coords: ({hx:.1f}, {hy:.1f})")
-
-        # ── Human-like smoothstep drag with micro-jitter ──────────
-        await page.mouse.move(hx, hy)
-        await page.wait_for_timeout(random.randint(250, 450))
-        await page.mouse.down()
-        await page.wait_for_timeout(random.randint(120, 220))
-
-        steps = random.randint(28, 42)
-        for i in range(1, steps + 1):
-            t = i / steps
-            eased = t * t * (3 - 2 * t)            # smoothstep
-            jitter_y = random.uniform(-2.0, 2.0)
-            if i % random.randint(8, 12) == 0:      # occasional micro-pause
-                await page.wait_for_timeout(random.randint(10, 35))
-            await page.mouse.move(
-                hx + drag_distance * eased,
-                hy + jitter_y,
-            )
-            await page.wait_for_timeout(random.randint(7, 22))
-
-        # Overshoot → settle
-        overshoot = random.randint(2, 7)
-        await page.mouse.move(hx + drag_distance + overshoot, hy)
-        await page.wait_for_timeout(random.randint(50, 110))
-        await page.mouse.move(hx + drag_distance, hy + random.uniform(-0.5, 0.5))
-        await page.wait_for_timeout(random.randint(80, 150))
-        await page.mouse.up()
-
-        # Wait for Shopee's backend validation
-        await page.wait_for_timeout(random.randint(2500, 3500))
-
-        if not await _is_captcha_detected(page):
-            print("   ✅ [CAPTCHA] Slider solved!")
-            return True
-
-        print("   ⚠️ [CAPTCHA] Drag completed but captcha still present")
-        return False
-
-    except Exception as e:
-        print(f"   ❌ [CAPTCHA] Drag simulation error: {e}")
-        return False
-
-
 async def _reload_captcha_page(page, captcha_url: str) -> bool:
     """
     Reload the captcha page for a fresh puzzle challenge.
@@ -1093,56 +740,22 @@ async def _handle_captcha(page, destination_url: str, max_wait_seconds: int = 12
     """
     Unified captcha entry point called throughout all scrapers.
 
-    Flow:
-      • Classify captcha type from page URL + body text.
-      • For 'slider': a single AI/CV solve attempt. On success, navigates to
-        destination_url and checks whether another captcha immediately
-        appears (re-captcha'd) before declaring victory.
-      • For other types / on failure: manual prompt straight away — no
-        repeated reload-and-retry loop (matches Lazada's captcha flow: don't
-        rapid-refresh hunting for a solvable puzzle, just hand it to a human).
+    There is no auto-solver (no gap detection, no AI): every captcha is handed
+    to a human straight away — no reload-and-retry loop (matches Lazada's
+    captcha flow: don't rapid-refresh hunting for a solvable puzzle).
 
-    Critical fix: saves the CAPTCHA PAGE URL (page.url at call-time) separately
-    from destination_url — reloads must go to /verify/captcha?..., NOT back to
-    the product/shop page, otherwise Shopee does NOT issue a new puzzle.
+    Flow:
+      • Log the encounter and classify the captcha type (label for the prompt).
+      • Prompt the user to solve it in the browser window, then press ENTER.
+      • Navigate to destination_url and check the captcha is gone.
     """
     safe_label = re.sub(r'[^\w]', '_', destination_url)[:40]
     await log_captcha_encounter(page, f"captcha_at_{safe_label}")
 
     captcha_type = await _classify_captcha_type(page)
-    captcha_page_url = page.url   # /verify/captcha?... — save for reloads
-    print(f"   🔍 [CAPTCHA] type={captcha_type}  captcha_url={captcha_page_url[:80]}")
+    print(f"   🔍 [CAPTCHA] type={captcha_type}  captcha_url={page.url[:80]}")
 
-    if captcha_type == "slider":
-        widget_ready = await _wait_for_captcha_widget(page, timeout_ms=15000)
-        if not widget_ready:
-            print("   ⚠️ [CAPTCHA] Widget never appeared — going to manual fallback")
-        else:
-            print("   🤖 [CAPTCHA] Single auto-solve attempt ...")
-
-            if await _ai_solve_slider_captcha(page):
-                try:
-                    await page.goto(destination_url, wait_until="domcontentloaded", timeout=60000)
-                    await human_delay(5.0, 9.0)
-                except Exception as e:
-                    print(f"   ❌ [CAPTCHA] Post-solve navigation failed: {e}")
-                    return False
-
-                if not await _is_captcha_detected(page):
-                    print("   ✅ [CAPTCHA] Fully recovered!")
-                    return True
-                print("   ⚠️ [CAPTCHA] Re-captcha appeared — falling back to manual...")
-            else:
-                # No rapid reload-and-retry loop — one miss goes straight to
-                # manual instead of repeatedly reloading hunting for a
-                # solvable puzzle (that "รัวๆ" refresh behavior is exactly
-                # what stalls unattended runs without actually helping).
-                print("   ⚠️ [CAPTCHA] Auto-solve failed — falling back to manual...")
-
-    elif captcha_type in ("rotate", "click"):
-        print(f"   ℹ️ [CAPTCHA] '{captcha_type}' type — AI not supported, requesting manual solve.")
-
-    # ── Manual fallback ───────────────────────────────────────────
+    # ── Manual solve ──────────────────────────────────────────────
     print(f"\n   >>> Current page: {page.url}")
     prompt = (
         f"\n >>> ⚠️  [MANUAL] Captcha type='{captcha_type}'.\n"

@@ -4,11 +4,8 @@ camoufox        # optional engine — SCRAPER_BROWSER=camoufox  (then: python -m
 pandas
 pydantic
 requests
-numpy
-openai
 python-dotenv
 openpyxl
 xlrd
 beautifulsoup4
 lxml
-Pillow

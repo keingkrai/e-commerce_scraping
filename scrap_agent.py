@@ -32,6 +32,36 @@ Supported platforms  (from the JSON memory file):
                                   (run action 0 once first to set a UK delivery postcode;
                                   reviews = only those shown on the product page;
                                   a whole category's top products via action 6)
+  • MULTY Beauty → MULTYBEAUTY_LINK : "ALL" (whole store), brand names or brand URLs
+                                  → action 2 (+3). Plain JSON API, no browser or login.
+                                  Manual mode also has keyword search (1), categories
+                                  ranked by best sellers (6) and reviews (4, rare)
+  • Lemon8 (manual mode only): posts from the TH feed tabs (บิวตี้, แฟชั่น, …)
+                                  → action 6; full post detail (views, saves, hashtags,
+                                  text read from images) → action 3; comments + replies
+                                  → action 4; brand / keyword buzz (hashtag views, recent
+                                  posts, keyword page) from names or brand_master.xlsx
+                                  → action 1. Plain HTTP, no browser or login
+  • TikTok Top Ads (manual mode only): TikTok Creative Center top auction ads
+                                  for a country / period / industry → action 7;
+                                  top 100 trending hashtags → action 8;
+                                  top 100 trending videos → action 9
+                                  (all need a logged-in session — action 0 first)
+  • PChome 24h (TW), Namshi (UAE) and Trendyol (TR) (manual mode only): plain HTTP,
+                                  no login, robots.txt read and obeyed (Namshi tells automated
+                                  clients from people: its pages open in a real Chrome window,
+                                  and on the developer's PC it still refused after 1–2 pages).
+                                  PChome: keyword search (1), brands (2), details (3),
+                                  reviews (4, ≤10 per product). Namshi: brands (2), details (3),
+                                  categories (6; ALL = the whole storefront, many hours,
+                                  resumable). Trendyol: brand-category pages (2), details (3),
+                                  reviews (4, ≤20 per product), categories (6; BEAUTY /
+                                  ALL = sweep many categories). Namshi and Trendyol
+                                  have no keyword search (their robots.txt disallows it)
+  • Noon (UAE, manual mode only): plain HTTP like the three above; brands (2),
+                                  details (3), reviews (4, ≤5 per product),
+                                  categories (6). No keyword search (robots.txt)
+                                  and no sales figures
 
 STEPS IN THE PIPELINE
 ──────────────────────
@@ -64,7 +94,7 @@ import re
 import sys
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -78,6 +108,15 @@ from scrapers import cloak_taobao         as taobao
 from scrapers import cloak_superdrug      as superdrug
 from scrapers import cloak_tesco          as tesco
 from scrapers import cloak_amazon_uk      as amazon_uk
+from scrapers import cloak_tiktok_topads  as tiktok_topads
+from scrapers import cloak_tiktok_hashtags as tiktok_hashtags
+from scrapers import cloak_tiktok_videos  as tiktok_videos
+from scrapers import cloak_multybeauty    as multybeauty
+from scrapers import cloak_lemon8         as lemon8
+from scrapers import cloak_pchome         as pchome
+from scrapers import cloak_namshi         as namshi
+from scrapers import cloak_trendyol       as trendyol
+from scrapers import cloak_noon           as noon
 
 # ════════════════════════════════════════════════════════════════════════════════
 # Config
@@ -101,6 +140,7 @@ PLATFORM_URL_KEYS: Dict[str, str] = {
     "superdrug": "SUPERDRUG_LINK",
     "tesco":   "TESCO_LINK",
     "amazon_uk": "AMAZON_UK_LINK",
+    "multybeauty": "MULTYBEAUTY_LINK",
 }
 
 # ════════════════════════════════════════════════════════════════════════════════
@@ -112,10 +152,11 @@ STEPS = {
         "name": "Create / Refresh Session",
         "desc": (
             "Login to platform and save browser session\n"
-            "      Amazon UK: no login — sets a UK delivery postcode (UK prices/stock)"
+            "      Amazon UK: no login — sets a UK delivery postcode (UK prices/stock)\n"
+            "      TikTok Top Ads: any TikTok account (signed out only 3 ads show)"
         ),
         "emoji": "🔐",
-        "platforms": ["shopee", "lazada", "pinduoduo", "taobao", "amazon_uk"],
+        "platforms": ["shopee", "lazada", "pinduoduo", "taobao", "amazon_uk", "tiktok_topads"],
     },
     1: {
         "name": "Search by Keyword",
@@ -128,10 +169,17 @@ STEPS = {
             "      Tesco: keywords, or pasted search / category (/browse/…) URLs —\n"
             "             price, Clubcard price, GTIN, rating, aisle (48 per page)\n"
             "      Amazon UK: keywords or search URLs — price, rating, 'bought in past\n"
-            "             month', sponsored (keep pages low: default 3)"
+            "             month', sponsored (keep pages low: default 3)\n"
+            "      MULTY Beauty: keywords match product titles (mostly English)\n"
+            "      PChome 24h: keywords (Chinese or English) — price, rating, review count,\n"
+            "             best sellers first; up to 2,000 products per keyword; no sold count\n"
+            "      Lemon8: brand / keyword buzz — #hashtag all-time views + posts in the last\n"
+            "             N days, the site's keyword page (search or AI page with total\n"
+            "             reads), posts found; names typed or brand_master.xlsx (~10 s/brand)"
         ),
         "emoji": "🔍",
-        "platforms": ["shopee", "lazada", "watsons", "konvy", "pinduoduo", "taobao", "tesco", "amazon_uk"],
+        "platforms": ["shopee", "lazada", "watsons", "konvy", "pinduoduo", "taobao", "tesco", "amazon_uk",
+                      "multybeauty", "lemon8", "pchome"],
     },
     2: {
         "name": "Collect Shop / Brand Products",
@@ -143,10 +191,21 @@ STEPS = {
             "      Pinduoduo: products from mall_id(s) or shop link(s); uses the saved\n"
             "                 session (run action 0 first if it has expired)\n"
             "      Superdrug: brand/category URL(s) or brand name(s) — price, EAN,\n"
-            "                 rating, review count, stock in one pass (fast)"
+            "                 rating, review count, stock in one pass (fast)\n"
+            "      MULTY Beauty: ALL = whole store (~2,700 products, under a minute),\n"
+            "                 or brand names / brand URLs — price, discount, sold count\n"
+            "      PChome 24h: brand names — searched as keywords (no brand filter exists);\n"
+            "                 column title_mentions_target marks rows whose title has the brand\n"
+            "      Namshi: brand pages, e.g. skin1004 or men-beauty/clinique, or a namshi.com URL —\n"
+            "                 price, rating, 'N+ sold recently', 500 products max per page\n"
+            "      Trendyol: brand-in-category pages (…-x-b<id>-c<id>, copied from the site)\n"
+            "                 — price, rating, orders ('3000+'), best-seller rank\n"
+            "      Noon: brand codes like cerave / skin1004, or brand page URLs — price,\n"
+            "                 rating, category best-seller rank; up to 2,500 per brand"
         ),
         "emoji": "🛍️",
-        "platforms": ["shopee", "lazada", "watsons", "pinduoduo", "superdrug"],
+        "platforms": ["shopee", "lazada", "watsons", "pinduoduo", "superdrug", "multybeauty",
+                      "pchome", "namshi", "trendyol", "noon"],
     },
     3: {
         "name": "Collect Product Details",
@@ -158,10 +217,21 @@ STEPS = {
             "      Tesco: ingredients, pack size, how to use, marketing copy, images\n"
             "      Amazon UK: BSR, bullets, ingredients, rating histogram, details tables\n"
             "      Taobao: brand, net content, origin, SPF, 备案号, SKUs/prices — best\n"
-            "              sellers from a search file only, ~40 pages/day, resumes daily"
+            "              sellers from a search file only, ~40 pages/day, resumes daily\n"
+            "      MULTY Beauty: sub-category, description, every shade/size with its\n"
+            "              price and stock, images (~1.5 s per product)\n"
+            "      Lemon8: per post — full text, hashtags, publish time, views, likes,\n"
+            "              saves, comment count, text read from the images (brand names),\n"
+            "              author followers (~2 s per post; post URLs/ids or a feed file)\n"
+            "      PChome 24h: brand, description, specs, rating, review count, stock, images\n"
+            "      Namshi: brand, SKU, price, rating summary, 'N+ sold recently', description\n"
+            "      Trendyol: seller, barcode, rating + review count, orders in the last 3 days,\n"
+            "              baskets / favourites / page views (rounded), category path, attributes\n"
+            "      Noon: sellers and their ratings, specifications, description, images"
         ),
         "emoji": "📝",
-        "platforms": ["shopee", "lazada", "konvy", "pinduoduo", "taobao", "superdrug", "tesco", "amazon_uk"],
+        "platforms": ["shopee", "lazada", "konvy", "pinduoduo", "taobao", "superdrug", "tesco", "amazon_uk",
+                      "multybeauty", "lemon8", "pchome", "namshi", "trendyol", "noon"],
     },
     4: {
         "name": "Collect Reviews — With Comments",
@@ -174,10 +244,18 @@ STEPS = {
             "      Pinduoduo: scrape reviews by scrolling (capped per product)\n"
             "      Superdrug: PowerReviews, newest first (capped per product)\n"
             "      Tesco: clicks 'Show more reviews', 10 per click (capped per product)\n"
-            "      Amazon UK: only the reviews on the product page (~8–13, no sign-in)"
+            "      Amazon UK: only the reviews on the product page (~8–13, no sign-in)\n"
+            "      MULTY Beauty: reviews are rare — products with no rating are skipped\n"
+            "      Lemon8: post comments + replies (text, likes, time, commenter, whether\n"
+            "              the post's author answered) — 2 per call, capped per post;\n"
+            "              after action 3, posts with 0 comments are skipped\n"
+            "      PChome 24h: the reviews on the product page (at most 10 per product)\n"
+            "      Trendyol: the first reviews in the product page's data (at most 20, Turkish)\n"
+            "      Noon: the reviews on the product page (at most 5 per product)"
         ),
         "emoji": "💬",
-        "platforms": ["shopee", "lazada", "watsons", "konvy", "pinduoduo", "superdrug", "tesco", "amazon_uk"],
+        "platforms": ["shopee", "lazada", "watsons", "konvy", "pinduoduo", "superdrug", "tesco", "amazon_uk",
+                      "multybeauty", "lemon8", "pchome", "trendyol", "noon"],
     },
     5: {
         "name": "Collect Reviews — By Stars",
@@ -188,13 +266,59 @@ STEPS = {
     6: {
         "name": "Collect Category Products",
         "desc": (
-            "Scrape listings from the site's own category pages [Pinduoduo / Amazon UK]\n"
+            "Scrape listings from the site's own category pages [Pinduoduo / Amazon UK /\n"
+            "      MULTY Beauty / Lemon8 feed tabs]\n"
             "      Pinduoduo: 美妆 = every sub-category, 美妆/面膜 = one sub-category\n"
             "      Amazon UK: paste a category URL — top products of it and every\n"
-            "                 sub-category (Best Sellers top 100 + search pages)"
+            "                 sub-category (Best Sellers top 100 + search pages)\n"
+            "      MULTY Beauty: ALL = every sub-category, เมคอัพ = a category,\n"
+            "                 เมคอัพ/ปาก = one sub-category — ranked by best sellers\n"
+            "      Lemon8: posts from feed tabs (default บิวตี้) — the feed is an\n"
+            "                 endless recommended stream, so you set how many posts (likes,\n"
+            "                 author, text preview; add action 3 for views/saves/hashtags)\n"
+            "      Namshi: category codes like women-beauty-skincare (or URLs) — 500 products\n"
+            "                 per listing, so sub-categories are followed too; ALL = the whole\n"
+            "                 storefront (hundreds of thousands of products, many hours, resumable)\n"
+            "      Trendyol: presets kozmetik / cilt-bakimi, slugs like cilt-bakimi-x-c85, or\n"
+            "                 category URLs — 36 per page, ~5,000 readable per category (138 pages);\n"
+            "                 BEAUTY / ALL = sweep many categories from the site's sitemap, big ones\n"
+            "                 split into brand pages (hours to weeks, resumable)\n"
+            "      Noon: presets skincare / makeup / …, category paths or URLs — 50 per page,\n"
+            "                 2,500 per listing, so sub-categories of bigger ones are read too"
         ),
         "emoji": "📂",
-        "platforms": ["pinduoduo", "amazon_uk"],
+        "platforms": ["pinduoduo", "amazon_uk", "multybeauty", "lemon8", "namshi", "trendyol", "noon"],
+    },
+    7: {
+        "name": "Collect Top Ads",
+        "desc": (
+            "TikTok Creative Center → Top Ads: every ad in the list for a country /\n"
+            "      period (7, 30, 180 days), optionally per industry — title, brand,\n"
+            "      industry, objective, likes, CTR rank, budget level, video/cover links\n"
+            "      (TH: ~60 ads for 30 days, 400 for 180 days)"
+        ),
+        "emoji": "📣",
+        "platforms": ["tiktok_topads"],
+    },
+    8: {
+        "name": "Collect Trending Hashtags",
+        "desc": (
+            "TikTok Trends → Hashtag: top 100 hashtags for a country / period (7, 30,\n"
+            "      90 days), optionally per industry — posts, views, daily popularity\n"
+            "      curve, top 3 creators (uses the same login as Top Ads)"
+        ),
+        "emoji": "#️⃣",
+        "platforms": ["tiktok_topads"],
+    },
+    9: {
+        "name": "Collect Trending Videos",
+        "desc": (
+            "TikTok Trends → Video: top 100 videos for US / JP / VN / TH / ID, 7 or 30\n"
+            "      days, by views / engagement / 6s views, optionally per content\n"
+            "      category — creator, followers, title, views, engagement, TikTok link"
+        ),
+        "emoji": "🎬",
+        "platforms": ["tiktok_topads"],
     },
 }
 
@@ -364,6 +488,26 @@ def _ask_int(prompt: str, default: int, lo: int, hi: int) -> int:
     return default
 
 
+def _ask_periods(choices) -> List[int]:
+    """Periods in days, picked from `choices` (comma separated).
+    Enter or ALL = every one (the default)."""
+    shown = ", ".join(str(p) for p in choices)
+    raw = safe_input(
+        f"Period(s) in days — {shown}, comma separated, or ALL [default: ALL]: ",
+        default="ALL",
+    ).strip()
+    if not raw or raw.upper() == "ALL":
+        return list(choices)
+    numbers = [int(p) for p in re.findall(r"\d+", raw)]
+    ignored = [p for p in numbers if p not in choices]
+    if ignored:
+        print(f"   ↳ ignored, not offered by the site: {', '.join(map(str, ignored))}")
+    picked = list(dict.fromkeys(p for p in numbers if p in choices))
+    if not picked:
+        print("   ↳ no valid period — using ALL")
+    return picked or list(choices)
+
+
 def _is_all_brands_request(urls: List[str]) -> bool:
     """WATSONS_LINK / KONVY_LINK containing ALL (or *) means: every brand on that site's brand list."""
     return any(u.strip().upper() in ("ALL", "*") for u in urls)
@@ -407,9 +551,10 @@ async def _run_konvy_all_brands() -> Optional[pd.DataFrame]:
 async def _run_watsons_all_brands() -> Optional[pd.DataFrame]:
     """Ask the all-brands options, then run watsons.run_all_brands()."""
     print("\nWatsons ALL-brands mode: walks Watsons' whole brand list (~755 brands), one brand page")
-    print("after another, ~10-15 s apart (robots.txt Crawl-delay 10). Progress is saved after every")
-    print("brand, so it can be stopped and continued — a full run with details spans several days.")
-    print("robots.txt also asks for visits 04:00–08:45 UTC (11:00–15:45 Thai time).")
+    print("after another; every page (brand pages and product pages) is ~10 s apart (robots.txt")
+    print("Crawl-delay 10). Progress is saved after every brand, so it can be stopped and continued —")
+    print("a full run with details spans several days. If Watsons blocks, it pauses 15/30/60 min and")
+    print("carries on by itself. robots.txt also asks for visits 04:00–08:45 UTC (11:00–15:45 Thai time).")
 
     detail = safe_input(
         "\nCollect full product details too? (y/n) [default: y]\n"
@@ -432,6 +577,86 @@ async def _run_watsons_all_brands() -> Optional[pd.DataFrame]:
     return await watsons.run_all_brands(
         detail=detail, only=only or None, max_brands=max_brands, resume=resume,
     )
+
+
+async def _run_namshi_whole_site() -> Optional[pd.DataFrame]:
+    """Ask the whole-site options, then run namshi.run_whole_site()."""
+    print("\nNamshi WHOLE-SITE mode: every product of the UAE storefront, read from the public listing pages.")
+    print("⚠️  Namshi's front end tells automated clients from people. Pages are loaded in a real Chrome window")
+    print("(Playwright; it must stay open — minimising is fine, closing it stops the run) and nothing is disguised.")
+    print("In the last test on the developer's PC (2026-12-14) it served only the first page or two and then refused")
+    print("the session, so a long run could not get through; the run stops after a few unanswered pages and keeps")
+    print("what it has. It may work on another network.")
+    print("It is big — women-clothing alone shows ~159,000 products, kids ~65,000, home ~23,000 — at ~60 per")
+    print("page, ~1.8 MB per page, 3–5 s apart: expect MANY hours (likely over a day) and several GB of traffic")
+    print("for everything. Every listing is saved as soon as it is read, so you can stop (Ctrl+C) and continue.")
+    print("A listing the site counts above ~10,000 is split into sub-categories, then brands; whatever still")
+    print("cannot be read in full is listed in the coverage file. Price / sales tags are as of each page's moment.")
+    if safe_input("\nTry anyway? (y/n) [default: n]: ", default="n").strip().lower() not in ("y", "yes"):
+        print("   Cancelled — nothing was collected.")
+        return None
+    print(f"Departments: {', '.join(namshi.SITE_SEEDS)}")
+    only = get_list_input("Only these departments (e.g. women-beauty , men-beauty; Enter = all):")
+
+    verify = safe_input(
+        "\nAfterwards check every brand on the brand index for products the category split missed? (y/n) [default: y]\n"
+        "  (about 1,600 extra requests ≈ 2 hours; any brand with a gap is read in full): ",
+        default="y",
+    ).strip().lower() in ("", "y", "yes")
+
+    resume = False
+    saved = namshi.site_checkpoint_summary()
+    if saved:
+        print(f"\n💾 Earlier whole-site run from {saved['last_collected']}: {saved['listings_done']:,} listing(s) done, "
+              f"{saved['products']:,} product(s)")
+        resume = safe_input(
+            "Continue from it and skip those listings? (y/n) [default: y]: ", default="y"
+        ).strip().lower() in ("", "y", "yes")
+
+    return await namshi.run_whole_site(seeds=only or None, verify_brands=verify, resume=resume)
+
+
+async def _run_trendyol_sweep(default_scope: List[str]) -> Optional[pd.DataFrame]:
+    """Ask the sweep options, show what the scope matches, then run trendyol.run_whole_site()."""
+    print("\nTrendyol SWEEP mode: many categories in one go, chosen from Trendyol's own sitemap of ~3,700 categories.")
+    print("It is NOT the whole catalogue (tens of millions of products): the site lets a category be read only to its")
+    print("138th page (~5,000 products). A category showing more is also read as its brand-in-category pages.")
+    print("Pages are 36 products, 3–6 s apart — a beauty sweep takes many hours, ALL takes weeks; every finished")
+    print("category is saved, so you can stop (Ctrl+C) and continue. Trendyol's terms are reported to forbid automated")
+    print("extraction without written consent (not read by this tool) — check them before using the data.")
+    print("\nScope:  BEAUTY = beauty / personal-care words in the category names (makyaj, cilt-bakim, sac-bakim, parfum, …)")
+    print("        ALL    = every category        or words / slugs / ids, e.g.  sampuan , makyaj-x-c100 , 100")
+    scope = get_list_input(f"Scope [Enter = {', '.join(default_scope)}]:") or list(default_scope)
+
+    matched = await trendyol.list_site_categories(scope)
+    if not matched:
+        print("❌ Nothing matched (or the category sitemap could not be read).")
+        return None
+    print(f"\n{len(matched):,} categor(ies) match {', '.join(scope)}; the first ones:")
+    for slug, cid in matched[:30]:
+        print(f"   {cid:>7}  {slug}")
+    if len(matched) > 30:
+        print(f"   … and {len(matched) - 30:,} more (the full list is saved when the run starts)")
+    if safe_input(f"\nSweep these {len(matched):,} categories? (y/n) [default: n]: ", default="n").strip().lower() not in ("y", "yes"):
+        print("   Cancelled — nothing was collected.")
+        return None
+
+    split = safe_input(
+        "Read a category that shows more than 4,968 products as its brand-in-category pages too? (y/n) [default: y]\n"
+        "  (downloads ~100 MB of sitemaps once; many more pages, but reaches beyond the first ~5,000): ",
+        default="y",
+    ).strip().lower() in ("", "y", "yes")
+
+    resume = False
+    saved = trendyol.site_checkpoint_summary()
+    if saved:
+        print(f"\n💾 Earlier sweep from {saved['last_collected']}: {saved['listings_done']:,} categor(ies) done, "
+              f"{saved['products']:,} product(s)")
+        resume = safe_input(
+            "Continue from it and skip those categories? (y/n) [default: y]: ", default="y"
+        ).strip().lower() in ("", "y", "yes")
+
+    return await trendyol.run_whole_site(scope, split_by_brand=split, resume=resume)
 
 
 def _ask_resume(scraper, site: str, kind: str) -> bool:
@@ -487,6 +712,130 @@ def _label_from_keywords(keywords: List[str]) -> str:
     return _slugify("_".join(keywords[:2])) if keywords else ""
 
 
+def _label_from_multybeauty(targets: List[str]) -> str:
+    """'ALL' → 'all_products'; '…/brand/1028/Canmake' → 'Canmake'; a brand name is used as-is."""
+    if _is_all_brands_request(targets):
+        return "all_products"
+    names = []
+    for t in targets[:2]:
+        match = re.search(r"/brand/\d+/([^/?#]+)", t)
+        names.append(match.group(1) if match else t)
+    return _label_from_keywords(names)
+
+
+def _ask_multybeauty_detail_count(df_list: pd.DataFrame) -> pd.DataFrame:
+    """For a big MULTY listing, ask how many products to open — highest sold_count first."""
+    df_unique = df_list.drop_duplicates("product_url")
+    if "sold_count" in df_unique.columns:
+        df_unique = df_unique.sort_values("sold_count", ascending=False, na_position="last", kind="mergesort")
+    total = len(df_unique)
+    if total <= 300:
+        return df_unique
+    minutes = total * 1.5 / 60
+    print(f"\nDetails take ~1.5 s per product — all {total:,} ≈ {minutes:.0f} min "
+          "(stoppable; resume with action 3 later).")
+    n_open = _ask_int("Open details for how many (best sellers first, 0 = skip)", total, 0, total)
+    return df_unique.head(n_open)
+
+
+def _label_from_targets(targets: List[str]) -> str:
+    """Short file label from category / brand targets or URLs (last path segment of the first two)."""
+    names = []
+    for t in targets[:2]:
+        parts = [p for p in re.split(r"[/?#]", t.strip()) if p and "http" not in p and "." not in p]
+        names.append(parts[-1] if parts else t)
+    return _label_from_keywords(names)
+
+
+def _ask_detail_count(df_list: pd.DataFrame, site: str, seconds_each: float, ask_above: int = 100) -> pd.DataFrame:
+    """For a big listing, ask how many product pages to open — in listing order (PChome: the chosen
+    sort, Namshi / Trendyol: category rank), one row per product URL."""
+    df_unique = df_list.drop_duplicates("product_url") if "product_url" in df_list.columns else df_list
+    total = len(df_unique)
+    if total <= ask_above:
+        return df_unique
+    print(f"\n{site} product pages take ~{seconds_each:g} s each — all {total:,} ≈ {total * seconds_each / 60:.0f} min "
+          "(stoppable; resume with action 3 later).")
+    n_open = _ask_int("Open details for how many (top of the list first, 0 = skip)", total, 0, total)
+    return df_unique.head(n_open)
+
+
+def _ask_pchome_options() -> tuple:
+    """(max products per keyword, sort key) for PChome searches."""
+    print("\nPChome returns at most 2,000 products per keyword (20 per page, ~2 s per page).")
+    limit = _ask_int("Max products per keyword (0 = everything the site gives)", 200, 0, 2000)
+    keys = list(pchome.SORTS)
+    print("Sort:  " + "   ".join(f"[{i}] {pchome.SORTS[k][1]}" for i, k in enumerate(keys, 1)))
+    pick = _ask_int("Choose sort", keys.index(pchome.DEFAULT_SORT) + 1, 1, len(keys))
+    return (limit or None), keys[pick - 1]
+
+
+def _ask_lemon8_resume(kind: str) -> bool:
+    """Offer to continue a Lemon8 feed / detail run from its checkpoint."""
+    saved = lemon8.checkpoint_summary(kind)
+    if not saved:
+        return False
+    if kind == "feed":
+        what = ", ".join(f"{feed} {n:,}" for feed, n in (saved.get("feeds") or {}).items())
+        print(f"\n💾 Lemon8 feed checkpoint from {saved['last_collected']}: {saved['rows']:,} post rows ({what})")
+        question = "Keep those posts and top each feed up to the new limit? (y/n) [default: y]: "
+    elif kind == "scan":
+        print(f"\n💾 Lemon8 keyword-scan checkpoint from {saved['last_collected']}: "
+              f"{saved.get('brands', saved['rows']):,} brand(s) / keyword(s) done")
+        question = "Continue from it and skip those brands? (y/n) [default: y]: "
+    else:
+        rows = f"{saved['rows']:,} comment rows from " if kind == "comment" else ""
+        print(f"\n💾 Lemon8 {kind} checkpoint from {saved['last_collected']}: {rows}{saved['posts']:,} post(s)")
+        question = "Continue from it and skip those posts? (y/n) [default: y]: "
+    return safe_input(question, default="y").strip().lower() in ("", "y", "yes")
+
+
+def _ask_lemon8_post_count(df_posts: pd.DataFrame, task: str, seconds_each: float,
+                           ask_above: int, sort_cols=("likes",)) -> pd.DataFrame:
+    """For a big Lemon8 post list, ask how many posts to open — sorted by the first of
+    sort_cols the file has (most commented / most liked first)."""
+    df_unique = df_posts.drop_duplicates("post_id") if "post_id" in df_posts.columns else df_posts
+    col = next((c for c in sort_cols if c in df_unique.columns), None)
+    if col:
+        df_unique = df_unique.sort_values(col, ascending=False, na_position="last", kind="mergesort")
+    total = len(df_unique)
+    if total <= ask_above:
+        return df_unique
+    minutes = total * seconds_each / 60
+    order = f"most {col.replace('comments', 'commented').replace('likes', 'liked')} first" if col else "in file order"
+    print(f"\n{task} take ~{seconds_each:g} s per post — all {total:,} ≈ {minutes:.0f} min "
+          "(stoppable; resume later).")
+    n_open = _ask_int(f"How many posts ({order}, 0 = skip)", total, 0, total)
+    return df_unique.head(n_open)
+
+
+def _get_lemon8_posts_input() -> Optional[pd.DataFrame]:
+    """Lemon8 posts for action 3 typed in, or read from a file with a post_url / post_id column."""
+    print("\nLemon8 posts: paste post URLs / ids, or give a file (.xlsx/.csv) with a")
+    print("post_url, product_url or post_id column (e.g. a lemon8_feed_*.xlsx from action 6).")
+    print("  1. Paste URL(s) / id(s) (comma separated)")
+    print("  2. Load from a file")
+    if safe_input("Enter choice (1 or 2) [default: 1]: ", default="1").strip() == "2":
+        path = Path(safe_input("Enter full path to file: ").strip().strip('"').strip("'"))
+        if not path.exists():
+            print(f"❌ File not found: {path}")
+            return None
+        try:
+            converters = {c: str for c in ("post_id", "author_id")}
+            df = (pd.read_excel(path, converters=converters) if path.suffix.lower() in (".xlsx", ".xls")
+                  else pd.read_csv(path, dtype=converters))
+        except Exception as exc:
+            print(f"❌ Failed to read '{path}': {exc}")
+            return None
+        if not {"post_url", "product_url", "post_id"} & set(df.columns):
+            print(f"❌ '{path.name}' has no post_url / product_url / post_id column. Found: {df.columns.tolist()}")
+            return None
+        print(f"✅ Loaded {len(df):,} row(s) from '{path.name}'")
+        return df
+    urls = get_list_input("Enter Lemon8 post URL(s) / id(s):")
+    return pd.DataFrame({"post_url": urls}) if urls else None
+
+
 def _label_from_superdrug(targets: List[str]) -> str:
     """'…/cerave/b/403790' → 'cerave'; a brand name is used as-is."""
     names = []
@@ -507,7 +856,9 @@ def _save_combined_excel(
     df_shop:   Optional[pd.DataFrame],
     df_detail: Optional[pd.DataFrame],
     df_review: Optional[pd.DataFrame],
+    key: str = "product_url",
 ) -> None:
+    """key = the column that joins the listing and detail sheets (Lemon8: post_id)."""
     has_shop   = df_shop   is not None and not df_shop.empty
     has_detail = df_detail is not None and not df_detail.empty
     has_review = df_review is not None and not df_review.empty
@@ -527,10 +878,10 @@ def _save_combined_excel(
     if has_detail: sheets["product_detail"] = df_detail.copy()
     if has_review: sheets["reviews"]        = df_review.copy()
 
-    if has_shop and has_detail:
-        detail_cols = [c for c in df_detail.columns if c not in df_shop.columns or c == "product_url"]
+    if has_shop and has_detail and key in df_shop.columns and key in df_detail.columns:
+        detail_cols = [c for c in df_detail.columns if c not in df_shop.columns or c == key]
         sheets["final_products"] = pd.merge(
-            df_shop, df_detail[detail_cols], on="product_url", how="left", suffixes=("", "_detail"),
+            df_shop, df_detail[detail_cols], on=key, how="left", suffixes=("", "_detail"),
         )
     elif has_detail and not has_shop:
         sheets["final_products"] = df_detail.copy()
@@ -875,6 +1226,40 @@ async def run_auto_pipeline(memory_path: Path = MEMORY_FILE) -> None:
             df_review=None,
         )
 
+    # ── MULTY Beauty ──────────────────────────────────────────────────────────
+    if "multybeauty" in active:
+        print_header("🧡 MULTY Beauty — Action 2: Brand / Whole-Store Products")
+        entries = platform_urls["multybeauty"]
+        context_label = _label_from_multybeauty(entries)
+        df_list_mb: Optional[pd.DataFrame] = None
+        df_detail_mb: Optional[pd.DataFrame] = None
+
+        try:
+            df_list_mb = await multybeauty.run_brand_products(entries)
+        except Exception as exc:
+            print(f"❌ MULTY Beauty action 2 error: {exc}")
+
+        if df_list_mb is not None and not df_list_mb.empty:
+            print(f"\n✅ {len(df_list_mb):,} product(s) collected from MULTY Beauty.")
+            df_for_detail = _ask_multybeauty_detail_count(df_list_mb)
+            if not df_for_detail.empty:
+                print_header("🧡 MULTY Beauty — Action 3: Product Details")
+                try:
+                    df_detail_mb = await multybeauty.run_product_detail(df_product=df_for_detail)
+                except Exception as exc:
+                    print(f"❌ MULTY Beauty action 3 error: {exc}")
+        else:
+            print("\n⚠️  No MULTY Beauty products were collected.")
+
+        _save_combined_excel(
+            platform="multybeauty",
+            selected_actions=[2, 3],
+            context_label=context_label,
+            df_shop=df_list_mb,
+            df_detail=df_detail_mb,
+            df_review=None,
+        )
+
     print_header("✅ Auto-Pipeline Complete")
     print(
         "\nNext steps in product_agent.py:\n"
@@ -886,6 +1271,60 @@ async def run_auto_pipeline(memory_path: Path = MEMORY_FILE) -> None:
 
 
 # ════════════════════════════════════════════════════════════════════════════════
+# Platform menu — grouped by zone / country
+# ════════════════════════════════════════════════════════════════════════════════
+# The numbers are the original menu numbers and never change when a platform is
+# added or moved (notes, README and muscle memory refer to them); only the zone
+# a platform is listed under changes.  Add a new platform here and nowhere else.
+# Each entry: (menu number, platform key used by STEPS, label shown, short note).
+
+PLATFORM_MENU: List[Tuple[str, List[Tuple[int, str, str, str]]]] = [
+    ("THAILAND  (TH)", [
+        (1,  "shopee",        "Shopee 🟧",        ""),
+        (2,  "lazada",        "Lazada 🟦",        ""),
+        (3,  "watsons",       "Watsons 🟩",       ""),
+        (4,  "konvy",         "Konvy 🩷",         ""),
+        (11, "multybeauty",   "MULTY Beauty 🧡",  "multybeauty.com"),
+        (12, "lemon8",        "Lemon8 🍋",        "lemon8-app.com — beauty posts, not a shop"),
+    ]),
+    ("GREATER CHINA  (CN / TW)", [
+        (5,  "pinduoduo",     "Pinduoduo 🟥",     "CN"),
+        (6,  "taobao",        "Taobao 🟠",        "CN"),
+        (13, "pchome",        "PChome 24h 🟧",    "TW, 24h.pchome.com.tw — no login, keyword search"),
+    ]),
+    ("UNITED KINGDOM  (UK)", [
+        (7,  "superdrug",     "Superdrug 🟪",     ""),
+        (8,  "tesco",         "Tesco 🔵",         ""),
+        (9,  "amazon_uk",     "Amazon UK 🟨",     "run action 0 once first"),
+    ]),
+    ("MIDDLE EAST & TURKEY  (AE / TR)", [
+        (14, "namshi",        "Namshi 🟫",        "UAE, namshi.com — categories / brands, no search"),
+        (15, "trendyol",      "Trendyol 🟠",      "TR, trendyol.com — categories / brand pages, no search"),
+        (16, "noon",          "Noon 🟡",          "UAE, noon.com — categories / brands, no search"),
+    ]),
+    ("SOCIAL / TRENDS  (country is chosen inside, default TH)", [
+        (10, "tiktok_topads", "TikTok Top Ads / Hashtags / Videos 🎵", "run action 0 once first"),
+    ]),
+]
+
+
+def _ask_platform() -> Optional[str]:
+    """Print the zone-grouped platform menu and return the chosen platform key
+    (None for an invalid choice)."""
+    by_number = {str(num): key for _, items in PLATFORM_MENU for num, key, _, _ in items}
+    numbers = sorted(int(n) for n in by_number)
+
+    print("\nSelect Platform:")
+    for zone, items in PLATFORM_MENU:
+        print(f"\n  ── {zone} ──")
+        for num, _key, label, note in sorted(items):
+            print(f"   {num:>2}. {label}" + (f"  ({note})" if note else ""))
+
+    choice = safe_input(f"\nEnter choice ({numbers[0]}-{numbers[-1]}): ").strip()
+    return by_number.get(choice)
+
+
+# ════════════════════════════════════════════════════════════════════════════════
 # Manual pipeline  (original interactive flow, preserved intact)
 # ════════════════════════════════════════════════════════════════════════════════
 
@@ -893,30 +1332,7 @@ async def run_manual_pipeline() -> None:
     print_header("🤖 E-Commerce Scraper Agent  (Manual Mode)")
 
     # ── 1. Select Platform ────────────────────────────────────────────────────
-    print("\nSelect Platform:")
-    print("1. Shopee   🟧")
-    print("2. Lazada   🟦")
-    print("3. Watsons  🟩")
-    print("4. Konvy    🩷")
-    print("5. Pinduoduo 🟥")
-    print("6. Taobao   🟠")
-    print("7. Superdrug 🟪  (UK)")
-    print("8. Tesco     🔵  (UK)")
-    print("9. Amazon UK 🟨  (run action 0 once first)")
-
-    platform_choice = safe_input("\nEnter choice (1-9): ").strip()
-    platform = (
-        "shopee"  if platform_choice == "1" else
-        "lazada"  if platform_choice == "2" else
-        "watsons" if platform_choice == "3" else
-        "konvy"   if platform_choice == "4" else
-        "pinduoduo" if platform_choice == "5" else
-        "taobao"  if platform_choice == "6" else
-        "superdrug" if platform_choice == "7" else
-        "tesco"   if platform_choice == "8" else
-        "amazon_uk" if platform_choice == "9" else
-        None
-    )
+    platform = _ask_platform()
 
     if not platform:
         print("❌ Invalid platform choice. Exiting.")
@@ -972,6 +1388,42 @@ async def run_manual_pipeline() -> None:
                 await taobao.create_taobao_session()
             elif platform == "amazon_uk":
                 await amazon_uk.create_amazon_session()
+            elif platform == "tiktok_topads":
+                await tiktok_topads.create_tiktok_session()
+
+        # ── Action 1 : Brand / keyword scan (Lemon8) ──────────────────────────
+        elif action == 1 and platform == "lemon8":
+            print("\nLemon8 brand / keyword scan: for each name it tries the hashtag (#name, lower case,")
+            print("no spaces) and opens the site's keyword page. Type names comma separated — use |")
+            print("for one brand's other names, e.g.  mistine|มิสทีน , srichand|ศรีจันทร์ , กันแดด")
+            print("— or give a file (.xlsx/.csv): brand_master.xlsx uses keyword_en / keyword_th / aliases.")
+            default_file = Path("brand_master.xlsx")
+            hint = f" [Enter = {default_file}]" if default_file.exists() else ""
+            raw = safe_input(f"Names or file path{hint}: ").strip().strip('"').strip("'")
+            brands_file, keywords = None, []
+            if not raw and default_file.exists():
+                brands_file = str(default_file)
+            elif raw.lower().endswith((".xlsx", ".xls", ".csv")):
+                if not Path(raw).exists():
+                    print(f"❌ File not found: {raw}. Skipping.")
+                    continue
+                brands_file = raw
+            else:
+                keywords = [k.strip() for k in raw.split(",") if k.strip()]
+            if not brands_file and not keywords:
+                print("❌ No names given. Skipping.")
+                continue
+            days = _ask_int("Hashtag posts from the last how many days", lemon8.DEFAULT_SCAN_DAYS, 1, 3650)
+            max_brands = (_ask_int("Brands in this run (0 = all remaining)", 0, 0, 100000) or None
+                          if brands_file else None)
+            resume = _ask_lemon8_resume("scan")
+            collected_df = await lemon8.run_keyword_scan(
+                keywords=keywords, brands_file=brands_file, days=days,
+                max_brands=max_brands, resume=resume,
+            )
+            df_shop = collected_df
+            if not context_label:
+                context_label = Path(brands_file).stem if brands_file else _label_from_keywords(keywords)
 
         # ── Action 1 : Search by Keyword ──────────────────────────────────────
         elif action == 1:
@@ -980,6 +1432,12 @@ async def run_manual_pipeline() -> None:
                 print("  cerave , https://www.tesco.com/shop/en-GB/browse/health-and-beauty/face-skincare/all")
             elif platform == "amazon_uk":
                 print("\nAmazon UK: type keywords, or paste amazon.co.uk search URLs (filters are kept).")
+            elif platform == "multybeauty":
+                print("\nMULTY Beauty: keywords match product titles, which are mostly English")
+                print("  (e.g. sunscreen , cushion , serum). For a whole brand use action 2 instead.")
+            elif platform == "pchome":
+                print("\nPChome 24h: keywords work best in Chinese, e.g.  精華液 , 防曬 , 面膜 , 理膚寶水")
+                print("  (robots.txt is read first; the site shows no sold count, only price / rating / review count).")
             konvy_all_brands = False
             if platform == "konvy":
                 print("\nKonvy:  [1] specific brands / keywords")
@@ -1069,6 +1527,18 @@ async def run_manual_pipeline() -> None:
                 )
                 collected_df = df_search
                 df_shop = df_search
+            elif platform == "multybeauty":
+                resume = _ask_resume(multybeauty, "MULTY Beauty", "listing")
+                df_search = await multybeauty.run_search_keyword(keywords, resume=resume)
+                collected_df = df_search
+                df_shop = df_search
+            elif platform == "pchome":
+                limit, sort_key = _ask_pchome_options()
+                resume = _ask_resume(pchome, "PChome", "listing")
+                df_search = await pchome.run_search_keyword(
+                    keywords, max_products_per_keyword=limit, sort=sort_key, resume=resume)
+                collected_df = df_search
+                df_shop = df_search
 
             product_urls: List[str] = (
                 df_search["product_url"].dropna().unique().tolist()
@@ -1085,7 +1555,7 @@ async def run_manual_pipeline() -> None:
                 print(f"\n✅ {len(product_urls)} product(s) found — "
                       + ("details for the best sellers follow in action 3." if 3 in selected_actions
                          else "for product details run action 3 with this search file."))
-            elif product_urls and platform in ("tesco", "amazon_uk") and 3 in selected_actions:
+            elif product_urls and platform in ("tesco", "amazon_uk", "multybeauty", "pchome") and 3 in selected_actions:
                 print(f"\n✅ {len(product_urls)} product(s) found — details follow in action 3.")
             elif product_urls:
                 print(f"\n✅ {len(product_urls)} product(s) found.")
@@ -1101,6 +1571,12 @@ async def run_manual_pipeline() -> None:
                         df_detail = await tesco.run_product_detail(df_product=df_search)
                     elif platform == "amazon_uk":
                         df_detail = await amazon_uk.run_product_detail(df_product=df_search)
+                    elif platform == "multybeauty":
+                        df_detail = await multybeauty.run_product_detail(
+                            df_product=_ask_multybeauty_detail_count(df_search))
+                    elif platform == "pchome":
+                        df_detail = await pchome.run_product_detail(
+                            df_product=_ask_detail_count(df_search, "PChome", 2.5))
 
         # ── Action 2 : Shop / Brand Products ──────────────────────────────────
         elif action == 2:
@@ -1169,6 +1645,81 @@ async def run_manual_pipeline() -> None:
                     context_label = _label_from_superdrug(targets)
                 collected_df = await superdrug.run_brand_products(targets, max_products_per_target=limit)
                 df_shop = collected_df
+            elif platform == "multybeauty":
+                print("\nMULTY Beauty: type ALL for the whole store (~2,700 products, under a minute),")
+                print("or brand names / brand URLs, e.g.  Canmake , cosrx , "
+                      "https://www.multybeauty.com/brand/1761/Srichand")
+                print("(a name also matches the site's duplicate entries: cosrx → CosRx + CosRx_C)")
+                targets = get_list_input("ALL, or brand name(s) / URL(s):")
+                if not targets:
+                    print("❌ No brands provided. Skipping.")
+                    continue
+                if not context_label:
+                    context_label = _label_from_multybeauty(targets)
+                resume = _ask_resume(multybeauty, "MULTY Beauty", "listing")
+                collected_df = await multybeauty.run_brand_products(targets, resume=resume)
+                df_shop = collected_df
+            elif platform == "pchome":
+                print("\nPChome 24h: type brand name(s) — Chinese or English, e.g.  理膚寶水 , CeraVe , 薇姿")
+                print("The site has no brand filter, so each name is searched like a keyword; the column")
+                print("title_mentions_target is True where the product title / description carries it.")
+                targets = get_list_input("Brand name(s):")
+                if not targets:
+                    print("❌ No brands provided. Skipping.")
+                    continue
+                limit, sort_key = _ask_pchome_options()
+                if not context_label:
+                    context_label = _label_from_keywords(targets)
+                resume = _ask_resume(pchome, "PChome", "listing")
+                collected_df = await pchome.run_brand_products(
+                    targets, max_products_per_target=limit, sort=sort_key, resume=resume)
+                df_shop = collected_df
+            elif platform == "namshi":
+                print("\nNamshi: paste brand page URL(s) or type the path after /uae-en/, e.g.")
+                print("  skin1004 , men-beauty/clinique")
+                print("(copy it from the site's own brand filter / brand page; search is not used —")
+                print(" robots.txt disallows it. A page lists 500 products at most.)")
+                targets = get_list_input("Brand page URL(s) / path(s):")
+                if not targets:
+                    print("❌ No brand pages provided. Skipping.")
+                    continue
+                limit = _ask_int("Max products per page (0 = all, up to 500)", 0, 0, 500)
+                if not context_label:
+                    context_label = _label_from_targets(targets)
+                resume = _ask_resume(namshi, "Namshi", "listing")
+                collected_df = await namshi.run_brand_products(
+                    targets, max_products_per_target=limit or None, resume=resume)
+                df_shop = collected_df
+            elif platform == "trendyol":
+                print("\nTrendyol: brand pages inside a category — open the brand in Trendyol's category page")
+                print("and paste its URL or slug, e.g.  lumenascent-kadin-parfum-x-b175307-g1-c86")
+                print("(…-x-b<brand id>-c<category id>). Search is not used — robots.txt disallows it.")
+                targets = get_list_input("Brand-category slug(s) / URL(s):")
+                if not targets:
+                    print("❌ No brand pages provided. Skipping.")
+                    continue
+                limit = _ask_int("Max products per page target (0 = until the listing ends)", 0, 0, 100000)
+                if not context_label:
+                    context_label = _label_from_targets(targets)
+                resume = _ask_resume(trendyol, "Trendyol", "listing")
+                collected_df = await trendyol.run_brand_products(
+                    targets, max_products_per_target=limit or None, resume=resume)
+                df_shop = collected_df
+            elif platform == "noon":
+                print("\nNoon: brand codes (cerave, skin1004, la_roche_posay) or brand page URLs. For one")
+                print("department only use category-path/brand, e.g. beauty/skin-care-16813/cerave")
+                print("(search is not used — robots.txt disallows it).")
+                targets = get_list_input("Brand(s) / brand URL(s):")
+                if not targets:
+                    print("❌ No brands provided. Skipping.")
+                    continue
+                limit = _ask_int("Max products per brand (0 = all, up to 2,500)", 0, 0, 2500)
+                if not context_label:
+                    context_label = _label_from_targets(targets)
+                resume = _ask_resume(noon, "Noon", "listing")
+                collected_df = await noon.run_brand_products(
+                    targets, max_products_per_target=limit or None, resume=resume)
+                df_shop = collected_df
             else:
                 shop_urls = get_list_input("Enter shop URL(s):")
                 if not shop_urls:
@@ -1223,6 +1774,109 @@ async def run_manual_pipeline() -> None:
             if not context_label and not collected_df.empty:
                 context_label = _label_from_keywords([str(collected_df["best_rank_category"].iloc[0]).split(" > ")[0]])
 
+        # ── Action 6 : Category Products (MULTY Beauty) ───────────────────────
+        elif action == 6 and platform == "multybeauty":
+            print("\nMULTY Beauty categories (category: sub-categories):")
+            print(await multybeauty.category_menu_text())
+            print("\nEnter = ALL (every sub-category), or e.g.  เมคอัพ  (a whole category),")
+            print("เมคอัพ/ปาก  (one sub-category), เมคอัพ/*  (each sub-category of it), or category URLs.")
+            categories = get_list_input("Categories [Enter = ALL]:") or ["ALL"]
+            limit = _ask_int("Max products per (sub-)category (0 = all)", 0, 0, 100000)
+            resume = _ask_resume(multybeauty, "MULTY Beauty", "listing")
+            collected_df = await multybeauty.run_category_products(
+                categories, max_products_per_target=limit or None, resume=resume,
+            )
+            df_shop = collected_df
+            if not context_label:
+                context_label = _label_from_keywords(categories)
+
+        # ── Action 6 : Feed posts (Lemon8) ────────────────────────────────────
+        elif action == 6 and platform == "lemon8":
+            print("\nLemon8 feed tabs (slug  Thai name):")
+            print(lemon8.feed_menu_text())
+            print("\nEnter = บิวตี้ (beauty), or slugs / Thai names / feed URLs, or ALL (every tab except")
+            print("สำหรับคุณ). Note: สกินแคร์ is nearly empty on the web — skincare posts are inside บิวตี้.")
+            feeds = get_list_input("Feeds [Enter = beauty]:") or list(lemon8.DEFAULT_FEEDS)
+            print("\nThe feed is an endless recommended stream (different posts every time), so set how")
+            print("many posts to collect per feed — ~2 s per 10 posts (500 ≈ 2 min).")
+            limit = _ask_int("Posts per feed", lemon8.DEFAULT_MAX_POSTS_PER_FEED, 1, 100000)
+            resume = _ask_lemon8_resume("feed")
+            collected_df = await lemon8.run_feed_posts(feeds, max_posts_per_feed=limit, resume=resume)
+            df_shop = collected_df
+            if not context_label:
+                context_label = _label_from_keywords(feeds)
+
+        # ── Action 6 : Category Products (Namshi) ─────────────────────────────
+        elif action == 6 and platform == "namshi":
+            print("\nNamshi categories: the code after /uae-en/ in the address bar, e.g.")
+            print("  women-beauty-skincare , women-beauty-makeup , men-beauty — or the full URL.")
+            print("Each listing reads its first 9 pages (500 products), so each category's sub-categories are")
+            print("opened too (2 levels, 40 pages at most per category) and every product keeps its deepest category.")
+            print("Type ALL for the WHOLE storefront (every department; many hours, resumable).")
+            categories = get_list_input("Category code(s) / URL(s) / ALL:")
+            if not categories:
+                print("❌ No categories provided. Skipping.")
+                continue
+            if _is_all_brands_request(categories):
+                collected_df = await _run_namshi_whole_site()
+                if collected_df is None or collected_df.empty:
+                    print("❌ No Namshi products collected. Skipping.")
+                    continue
+                if not context_label:
+                    context_label = "whole_site"
+                df_shop = collected_df
+            else:
+                expand = safe_input("Follow sub-categories? (y/n) [default: y]: ", default="y").strip().lower() in ("", "y", "yes")
+                limit = _ask_int("Max products per category (0 = all)", 0, 0, 100000)
+                if not context_label:
+                    context_label = _label_from_targets(categories)
+                resume = _ask_resume(namshi, "Namshi", "listing")
+                collected_df = await namshi.run_category_products(
+                    categories, max_products_per_target=limit or None, expand=expand, resume=resume)
+                df_shop = collected_df
+
+        # ── Action 6 : Category Products (Trendyol) ───────────────────────────
+        elif action == 6 and platform == "trendyol":
+            print(f"\nTrendyol categories — presets: {', '.join(trendyol.CATEGORY_PRESETS)}  (kozmetik = all beauty,")
+            print("cilt-bakimi = skincare), or a slug / URL like cilt-bakimi-x-c85 copied from the site.")
+            print("Listings run 36 products per page in the site's default order (the 'rank' column keeps it);")
+            print("'kozmetik' alone counts ~376,000 items (the page says 100.000+), but the site only lets a category be read to page 138 (~5,000),")
+            print("so set a limit if you want fewer (~4 s per page).")
+            print("Type BEAUTY (beauty / personal-care categories) or ALL (every category) to SWEEP many categories at once.")
+            categories = get_list_input("Category preset(s) / slug(s) / URL(s) / BEAUTY / ALL [Enter = cilt-bakimi]:") or ["cilt-bakimi"]
+            sweep = [c for c in categories if c.strip().upper() in ("BEAUTY", "ALL", "*")]
+            if sweep:
+                collected_df = await _run_trendyol_sweep(["ALL"] if any(c.strip().upper() in ("ALL", "*") for c in sweep) else ["BEAUTY"])
+                if collected_df is None or collected_df.empty:
+                    print("❌ No Trendyol products collected. Skipping.")
+                    continue
+                if not context_label:
+                    context_label = "sweep"
+                df_shop = collected_df
+            else:
+                limit = _ask_int("Max products per category (0 = until the listing ends)", 360, 0, 1000000)
+                if not context_label:
+                    context_label = _label_from_targets(categories)
+                resume = _ask_resume(trendyol, "Trendyol", "listing")
+                collected_df = await trendyol.run_category_products(
+                    categories, max_products_per_target=limit or None, resume=resume)
+                df_shop = collected_df
+
+        # ── Action 6 : Category Products (Noon) ───────────────────────────────
+        elif action == 6 and platform == "noon":
+            print(f"\nNoon categories — presets: {', '.join(noon.CATEGORY_PRESETS)}  (beauty = the whole")
+            print("department), or the path after /uae-en/ (beauty/skin-care-16813/moisturizers) or a URL.")
+            print("One listing shows 2,500 products at most, so sub-categories of bigger ones are read too —")
+            print("set a limit unless you want a long run (~5 s per 50 products). No sales figures here.")
+            categories = get_list_input("Category preset(s) / path(s) / URL(s) [Enter = skincare]:") or ["skincare"]
+            limit = _ask_int("Max products per category (0 = all)", 500, 0, 1000000)
+            if not context_label:
+                context_label = _label_from_targets(categories)
+            resume = _ask_resume(noon, "Noon", "listing")
+            collected_df = await noon.run_category_products(
+                categories, max_products_per_target=limit or None, resume=resume)
+            df_shop = collected_df
+
         # ── Action 6 : Category Products (Pinduoduo) ──────────────────────────
         elif action == 6:
             print("\nPress Enter to pick from Pinduoduo's current category list, or type")
@@ -1254,6 +1908,134 @@ async def run_manual_pipeline() -> None:
             df_shop = collected_df
             if not context_label and not collected_df.empty:
                 context_label = _label_from_keywords(collected_df["category_l2"].unique().tolist())
+
+        # ── Action 7 : TikTok Top Ads ─────────────────────────────────────────
+        elif action == 7:
+            default_country = tiktok_topads.DEFAULT_COUNTRY
+            country = safe_input(f"Country code [default: {default_country}]: ",
+                                 default=default_country).strip().upper() or default_country
+            periods = _ask_periods(tiktok_topads.PERIODS)
+            orders = list(tiktok_topads.SORT_OPTIONS)
+            print("\nSort order (sets the rank column):")
+            for i, key in enumerate(orders, 1):
+                print(f"  [{i}] {tiktok_topads.SORT_OPTIONS[key]}")
+            order_by = orders[_ask_int("Choose", 1, 1, len(orders)) - 1]
+            print("\nIndustries: Enter = all industries in one list, or English names / ids from the")
+            print("site's filter, comma separated, e.g.  Beauty & Personal Care , Haircare")
+            industries = [s.strip() for s in safe_input("Industries: ").split(",") if s.strip()]
+            max_items = _ask_int("Max ads per list (0 = all)", 0, 0, 100000)
+
+            collected_df = await tiktok_topads.run_top_ads(
+                country=country, periods=periods, industries=industries, order_by=order_by,
+                max_items_per_list=max_items or None,
+                ask=lambda prompt: asyncio.to_thread(safe_input, prompt),
+            )
+            if not context_label:
+                context_label = _label_from_keywords([country] + industries)
+
+        # ── Action 8 : TikTok trending hashtags ───────────────────────────────
+        elif action == 8:
+            default_country = tiktok_hashtags.DEFAULT_COUNTRY
+            country = safe_input(f"Country code [default: {default_country}]: ",
+                                 default=default_country).strip().upper() or default_country
+            periods = _ask_periods(tiktok_hashtags.PERIODS)
+            print("\nIndustries: Enter = all industries, or names / ids, comma separated:")
+            print("  " + ", ".join(tiktok_hashtags.INDUSTRIES.values()))
+            industries = [s.strip() for s in safe_input("Industries: ").split(",") if s.strip()]
+            max_items = _ask_int("Max hashtags per list (0 = all 100)", 0, 0, 100)
+
+            collected_df = await tiktok_hashtags.run_trending_hashtags(
+                country=country, periods=periods, industries=industries,
+                max_items_per_list=max_items or None,
+                ask=lambda prompt: asyncio.to_thread(safe_input, prompt),
+            )
+            if not context_label:
+                context_label = _label_from_keywords([country] + industries)
+
+        # ── Action 9 : TikTok trending videos ─────────────────────────────────
+        elif action == 9:
+            countries = tiktok_videos.COUNTRIES
+            country = safe_input(
+                f"Country code — {', '.join(countries)} [default: {tiktok_videos.DEFAULT_COUNTRY}]: ",
+                default=tiktok_videos.DEFAULT_COUNTRY,
+            ).strip().upper() or tiktok_videos.DEFAULT_COUNTRY
+            if country not in countries:
+                print(f"❌ The video page only covers {', '.join(countries)}. Skipping.")
+                continue
+            periods = _ask_periods(tiktok_videos.PERIODS)
+            sort_keys = list(tiktok_videos.SORTS)
+            print("\nSort order (sets the rank column):")
+            for i, key in enumerate(sort_keys, 1):
+                print(f"  [{i}] {tiktok_videos.SORTS[key][1]}")
+            raw = safe_input("Choose, comma separated, or ALL [default: 1]: ", default="1").strip()
+            if raw.upper() == "ALL":
+                sorts = sort_keys
+            else:
+                picks = [int(p) for p in re.findall(r"\d+", raw) if 1 <= int(p) <= len(sort_keys)]
+                sorts = list(dict.fromkeys(sort_keys[p - 1] for p in picks)) or [sort_keys[0]]
+            print("\nContent categories: Enter = all, or names / ids, comma separated:")
+            print("  " + ", ".join(tiktok_videos.CATEGORIES.values()))
+            categories = [s.strip() for s in safe_input("Categories: ").split(",") if s.strip()]
+            max_items = _ask_int("Max videos per list (0 = all 100)", 0, 0, 100)
+
+            collected_df = await tiktok_videos.run_trending_videos(
+                country=country, periods=periods, sorts=sorts, categories=categories,
+                max_items_per_list=max_items or None,
+                ask=lambda prompt: asyncio.to_thread(safe_input, prompt),
+            )
+            if not context_label:
+                context_label = _label_from_keywords([country] + categories)
+
+        # ── Action 3 : Post detail (Lemon8) ───────────────────────────────────
+        elif action == 3 and platform == "lemon8":
+            source_df = collected_df
+            if source_df is not None and not source_df.empty and "post_id" in source_df.columns:
+                print(f"🔗 Using the {source_df['post_id'].nunique():,} post(s) from the previous step …")
+            else:
+                source_df = _get_lemon8_posts_input()
+                if source_df is None or source_df.empty:
+                    print("❌ No Lemon8 posts provided. Skipping.")
+                    continue
+                collected_df = source_df
+                if not context_label:
+                    context_label = "posts"
+            df_for_detail = _ask_lemon8_post_count(source_df, "Post details", 2, 300)
+            if df_for_detail.empty:
+                print("ℹ️  0 posts picked — skipping details.")
+                continue
+            resume = _ask_lemon8_resume("detail")
+            df_detail = await lemon8.run_post_detail(df_posts=df_for_detail, resume=resume)
+
+        # ── Action 4 : Comments (Lemon8) ──────────────────────────────────────
+        elif action == 4 and platform == "lemon8":
+            # Prefer the detail file (comment counts → posts with 0 comments are skipped).
+            source_df = next((d for d in (df_detail, collected_df)
+                              if d is not None and not d.empty and "post_id" in d.columns), None)
+            if source_df is not None:
+                print(f"🔗 Using the {source_df['post_id'].nunique():,} post(s) from the previous step …")
+            else:
+                source_df = _get_lemon8_posts_input()
+                if source_df is None or source_df.empty:
+                    print("❌ No Lemon8 posts provided. Skipping.")
+                    continue
+                collected_df = source_df
+                if not context_label:
+                    context_label = "posts"
+            print("\nLemon8 gives 2 comments per call (~1.5 s), plus one call per comment that has replies.")
+            df_for_comments = _ask_lemon8_post_count(source_df, "Comments", 20, 50,
+                                                     sort_cols=("comments", "likes"))
+            if df_for_comments.empty:
+                print("ℹ️  0 posts picked — skipping comments.")
+                continue
+            cap = _ask_int("Max comment + reply rows per post (0 = all)",
+                           lemon8.DEFAULT_MAX_COMMENTS_PER_POST, 0, 100000)
+            replies = safe_input("Include replies to comments? (y/n) [default: y]: ",
+                                 default="y").strip().lower() not in ("n", "no")
+            resume = _ask_lemon8_resume("comment")
+            df_review = await lemon8.run_post_comments(
+                df_posts=df_for_comments, max_comments_per_post=cap or None,
+                include_replies=replies, resume=resume,
+            )
 
         # ── Actions 3 / 4 / 5 ────────────────────────────────────────────────
         elif action in (3, 4, 5):
@@ -1348,6 +2130,34 @@ async def run_manual_pipeline() -> None:
                     )
                     if collected_df is None or collected_df.empty:
                         collected_df = df_detail
+                elif platform == "multybeauty":
+                    has_df = (collected_df is not None and not collected_df.empty
+                              and "product_url" in collected_df.columns)
+                    df_for_detail = _ask_multybeauty_detail_count(collected_df) if has_df else None
+                    resume = _ask_resume(multybeauty, "MULTY Beauty", "detail")
+                    df_detail = await multybeauty.run_product_detail(
+                        product_urls=None if has_df else product_urls,
+                        df_product=df_for_detail, resume=resume,
+                    )
+                    if collected_df is None or collected_df.empty:
+                        collected_df = df_detail
+                elif platform in ("pchome", "namshi", "trendyol", "noon"):
+                    scraper, site, seconds = {
+                        "pchome": (pchome, "PChome", 2.5),
+                        "namshi": (namshi, "Namshi", 4.0),
+                        "trendyol": (trendyol, "Trendyol", 4.5),
+                        "noon": (noon, "Noon", 4.5),
+                    }[platform]
+                    has_df = (collected_df is not None and not collected_df.empty
+                              and "product_url" in collected_df.columns)
+                    df_for_detail = _ask_detail_count(collected_df, site, seconds) if has_df else None
+                    resume = _ask_resume(scraper, site, "detail")
+                    df_detail = await scraper.run_product_detail(
+                        product_urls=None if has_df else product_urls,
+                        df_product=df_for_detail, resume=resume,
+                    )
+                    if collected_df is None or collected_df.empty:
+                        collected_df = df_detail
 
             elif action == 4:
                 if platform == "shopee":
@@ -1392,6 +2202,36 @@ async def run_manual_pipeline() -> None:
                     df_review = await amazon_uk.run_product_reviews(
                         product_urls=product_urls, df_product=collected_df, resume=resume,
                     )
+                elif platform == "multybeauty":
+                    # The listing / detail file carries rating (and review_count) for every
+                    # product, so products without reviews are skipped without a call.
+                    source_df = (collected_df if collected_df is not None and not collected_df.empty
+                                 else df_detail)
+                    has_df = source_df is not None and not source_df.empty
+                    resume = _ask_resume(multybeauty, "MULTY Beauty", "review")
+                    df_review = await multybeauty.run_product_reviews(
+                        product_urls=None if has_df else product_urls,
+                        df_product=source_df if has_df else None, resume=resume,
+                    )
+                elif platform in ("pchome", "trendyol", "noon"):
+                    # Only the reviews carried by each product page (PChome ≤ 10, Trendyol ≤ 20,
+                    # Noon ≤ 5). A listing / detail file has the rating or review count, so
+                    # unrated products are skipped without a call.
+                    scraper, site, seconds = {
+                        "pchome": (pchome, "PChome", 2.5),
+                        "trendyol": (trendyol, "Trendyol", 4.5),
+                        "noon": (noon, "Noon", 4.5),
+                    }[platform]
+                    source_df = (collected_df if collected_df is not None and not collected_df.empty
+                                 else df_detail)
+                    has_df = source_df is not None and not source_df.empty
+                    if has_df:
+                        source_df = _ask_detail_count(source_df, site, seconds)
+                    resume = _ask_resume(scraper, site, "review")
+                    df_review = await scraper.run_product_reviews(
+                        product_urls=None if has_df else product_urls,
+                        df_product=source_df if has_df else None, resume=resume,
+                    )
 
             elif action == 5:
                 if platform == "shopee":
@@ -1402,7 +2242,7 @@ async def run_manual_pipeline() -> None:
     # ── 4. Combined output ────────────────────────────────────────────────────
     # Tesco / Amazon UK / Taobao listings come from action 1 (search), so it counts as the "shop" sheet
     ran_shop   = bool({2, 6} & set(selected_actions)) or (
-        platform in ("tesco", "amazon_uk", "taobao") and 1 in selected_actions)
+        platform in ("tesco", "amazon_uk", "taobao", "multybeauty", "lemon8", "pchome") and 1 in selected_actions)
     ran_detail = 3 in selected_actions
     ran_review = bool({4, 5} & set(selected_actions))
 
@@ -1415,6 +2255,7 @@ async def run_manual_pipeline() -> None:
             df_shop=df_shop,
             df_detail=df_detail,
             df_review=df_review,
+            key="post_id" if platform == "lemon8" else "product_url",
         )
 
     print_header("✅ All Selected Tasks Complete!")
