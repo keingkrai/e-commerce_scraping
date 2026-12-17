@@ -84,19 +84,28 @@ product info, and build the Omnichannel Master.
 USAGE
 ──────
 python scrap_agent.py
-  → interactive menu; choose Auto (A) to load from JSON, or Manual (M)
-    to enter URLs at the keyboard as before.
+  → home screen: [1] pick platform + tasks and answer the questions, or
+    [2] load shop / brand URLs from the JSON memory file (Auto).
+    Look & feel lives in ui.py, the task descriptions in cli_text.py.
 """
 
 import asyncio
+import functools
+import inspect
 import json
+import os
 import re
+import signal
 import sys
+import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
+
+import cli_text
+import ui
 
 # ── Platform scrapers ─────────────────────────────────────────────────────────
 from scrapers import cloak_shopee_AI_bot as shopee
@@ -117,6 +126,93 @@ from scrapers import cloak_pchome         as pchome
 from scrapers import cloak_namshi         as namshi
 from scrapers import cloak_trendyol       as trendyol
 from scrapers import cloak_noon           as noon
+
+# ════════════════════════════════════════════════════════════════════════════════
+# Run gate — "check before you start" (manual mode)
+# ════════════════════════════════════════════════════════════════════════════════
+# Every scraper module is wrapped in _Gated.  In manual mode the first thing an async
+# run_*() does is show what is about to run (the answers given so far) and wait for
+# Enter; its DataFrame result is counted for the summary at the end.  Everything else
+# (constants, *_summary(), create_*_session()) passes straight through, and the auto
+# pipeline (gate off) is untouched.
+
+_RUN: Dict[str, object] = {"gate": False, "platform": "", "action": -1, "results": []}
+
+# run_* functions that are really a different task from the action being run
+_TASK_OF_FUNCTION: Dict[str, int] = {
+    "run_product_detail": 3, "run_post_detail": 3,
+    "run_product_reviews": 4, "run_product_reviews_with_comments": 4,
+    "run_reviews": 4, "run_post_comments": 4,
+    "run_product_reviews_by_stars": 5,
+}
+
+
+# ── Ctrl+C ────────────────────────────────────────────────────────────────────
+# While a scraper runs (gate on) the first Ctrl+C cancels just that call: the scraper's own
+# clean-up runs (browser closed; Taobao also saves what it has) and control returns to the menu
+# with a summary.  Anywhere else — a menu, or a second press while it is still stopping — Ctrl+C
+# leaves the program.  At one of a job's questions Ctrl+C cancels the job (ui.interrupt_cancels).
+
+_INT: Dict[str, object] = {"task": None, "loop": None, "pressed": False}
+_PENDING_READS = 0          # safe_input() calls blocked on stdin right now (they run in worker threads)
+
+
+def _on_sigint(signum, frame) -> None:
+    task, loop = _INT["task"], _INT["loop"]
+    if task is not None and loop is not None and not task.done() and not _INT["pressed"]:
+        _INT["pressed"] = True
+        loop.call_soon_threadsafe(task.cancel)      # also wakes the event loop up
+        return
+    raise KeyboardInterrupt
+
+
+async def _run_interruptible(coro):
+    """Await a scraper call as its own task so Ctrl+C can stop it without stopping the program."""
+    loop = asyncio.get_running_loop()
+    task = loop.create_task(coro)
+    _INT.update(task=task, loop=loop, pressed=False)
+    ui.note("Ctrl+C = หยุดงานนี้ (ไฟล์ checkpoint ที่บันทึกไว้แล้วยังอยู่) · กดซ้ำ = ออกจากโปรแกรมทันที")
+    try:
+        return await task
+    except asyncio.CancelledError:
+        me = asyncio.current_task()
+        outer_cancelled = bool(me is not None and getattr(me, "cancelling", lambda: 0)())
+        if _INT["pressed"] and not outer_cancelled:     # our Ctrl+C, not someone cancelling the whole run
+            print()
+            ui.warn("หยุดงานนี้แล้ว")
+            raise ui.Interrupted from None
+        raise
+    finally:
+        _INT.update(task=None, pressed=False)
+
+
+class _Gated:
+    def __init__(self, module):
+        self._module = module
+
+    def __getattr__(self, name):
+        attr = getattr(self._module, name)
+        if not (name.startswith("run_") and inspect.iscoroutinefunction(attr)):
+            return attr
+
+        @functools.wraps(attr)
+        async def gated(*args, **kwargs):
+            if not _RUN["gate"]:
+                return await attr(*args, **kwargs)
+            _review_before_run(name)
+            result = await _run_interruptible(attr(*args, **kwargs))
+            rows = len(result) if isinstance(result, pd.DataFrame) else None
+            _RUN["results"].append((_task_label(name), rows))
+            return result
+
+        return gated
+
+
+shopee, lazada, watsons, konvy = (_Gated(m) for m in (shopee, lazada, watsons, konvy))
+pinduoduo, taobao, superdrug, tesco = (_Gated(m) for m in (pinduoduo, taobao, superdrug, tesco))
+amazon_uk, tiktok_topads, tiktok_hashtags = (_Gated(m) for m in (amazon_uk, tiktok_topads, tiktok_hashtags))
+tiktok_videos, multybeauty, lemon8, pchome = (_Gated(m) for m in (tiktok_videos, multybeauty, lemon8, pchome))
+namshi, trendyol, noon = (_Gated(m) for m in (namshi, trendyol, noon))
 
 # ════════════════════════════════════════════════════════════════════════════════
 # Config
@@ -333,15 +429,24 @@ def load_memory_file(path: Path = MEMORY_FILE) -> Optional[dict]:
     Accepts a raw path override for testing.
     """
     if not path.exists():
-        print(f"⚠️  Memory file not found: {path}")
+        ui.warn(f"ไม่พบไฟล์รายการ: {path}")
         return None
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
-        print(f"✅ Memory file loaded: {path}")
+        ui.ok(f"อ่านไฟล์รายการแล้ว: {path}")
         return data
     except Exception as exc:
-        print(f"❌ Could not parse memory file: {exc}")
+        ui.fail(f"อ่านไฟล์รายการไม่ได้: {exc}")
+        return None
+
+
+def _peek_memory(path: Path) -> Optional[int]:
+    """How many platforms the memory file lists URLs for (None = missing / unreadable). Silent."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return sum(1 for p in PLATFORM_URL_KEYS if extract_urls_for_platform(data, p))
+    except Exception:
         return None
 
 
@@ -386,34 +491,28 @@ def _build_watsons_brand_map(urls: List[str]) -> Dict[str, str]:
 # ════════════════════════════════════════════════════════════════════════════════
 
 def print_header(title: str) -> None:
-    print(f"\n{'='*60}")
-    print(f"{title.center(60)}")
-    print(f"{'='*60}")
+    ui.heading(title)
 
 
 def safe_input(prompt: str, default: str = "") -> str:
-    """input() that falls back to `default` instead of crashing when stdin hits EOF
-    (e.g. no interactive terminal attached)."""
+    """Plain input() for the prompts the scrapers write themselves (the ask= callbacks);
+    falls back to `default` instead of crashing when stdin hits EOF."""
+    global _PENDING_READS
+    _PENDING_READS += 1
     try:
-        return input(prompt)
-    except EOFError:
-        print(f"\n⚠️  No input available (EOF) — using default: '{default}'")
-        return default
+        return ui.read(prompt, default)
+    finally:
+        _PENDING_READS -= 1
 
 
-def get_list_input(prompt_text: str) -> List[str]:
-    print(f"\n{prompt_text}")
-    print("(Enter multiple items separated by commas)")
-    user_input = safe_input(">> ").strip()
-    if not user_input:
-        return []
-    return [item.strip() for item in user_input.split(",") if item.strip()]
+def get_list_input(question: str, hint: str = "", default=None) -> List[str]:
+    return ui.ask_list(question, hint, default)
 
 
 def load_df_from_file(file_path: str) -> Optional[pd.DataFrame]:
     path = Path(file_path.strip().strip('"').strip("'"))
     if not path.exists():
-        print(f"❌ File not found: {path}")
+        ui.fail(f"ไม่พบไฟล์: {path}")
         return None
     try:
         df = (
@@ -422,90 +521,89 @@ def load_df_from_file(file_path: str) -> Optional[pd.DataFrame]:
             else pd.read_csv(path)
         )
     except Exception as exc:
-        print(f"❌ Failed to read '{path}': {exc}")
+        ui.fail(f"อ่านไฟล์ '{path}' ไม่ได้: {exc}")
         return None
     if "product_url" not in df.columns:
-        print(f"❌ '{path.name}' has no 'product_url' column.  Found: {df.columns.tolist()}")
+        ui.fail(f"'{path.name}' ไม่มีคอลัมน์ product_url (มี: {', '.join(map(str, df.columns))})")
         return None
     if df.empty:
-        print(f"❌ '{path.name}' is empty.")
+        ui.fail(f"'{path.name}' ไม่มีข้อมูล")
         return None
-    print(f"✅ Loaded {len(df):,} row(s) from '{path.name}'")
+    ui.ok(f"อ่านไฟล์ '{path.name}' แล้ว {len(df):,} แถว")
     return df
 
 
-def get_product_urls_or_file(prompt_text: str):
-    print(f"\n{prompt_text}")
-    print("How do you want to provide product URLs?")
-    print("  1. Paste URL(s) directly (comma separated)")
-    print("  2. Load from a file path (.xlsx / .xls / .csv with a 'product_url' column)")
-    choice = safe_input("Enter choice (1 or 2) [default: 1]: ", default="1").strip()
-
-    if choice == "2":
+def get_product_urls_or_file(question: str):
+    how = ui.ask_choice(
+        question,
+        [("1", "วางลิงก์เอง", "คั่นด้วยคอมมา"),
+         ("2", "เลือกไฟล์", ".xlsx / .xls / .csv ที่มีคอลัมน์ product_url")],
+        default="1",
+    )
+    if how == "2":
         while True:
-            file_path = safe_input("Enter full path to file: ").strip()
+            file_path = ui.ask_text("ที่อยู่ไฟล์ (path)", strip_quotes=True)
             if not file_path:
-                print("❌ No path entered. Falling back to manual URL entry.")
+                ui.fail("ยังไม่ได้ใส่ที่อยู่ไฟล์ — เปลี่ยนเป็นวางลิงก์เอง")
                 break
             df_loaded = load_df_from_file(file_path)
             if df_loaded is not None:
                 urls = df_loaded["product_url"].dropna().unique().tolist()
                 return urls, df_loaded
-            retry = safe_input("Try another path? (y/n) [default: y]: ", default="y").strip().lower()
-            if retry in ("n", "no"):
+            if not ui.ask_yes_no("ลองไฟล์อื่นไหม?", default=True):
                 break
 
-    urls = get_list_input("Enter product URL(s):")
+    urls = get_list_input("ลิงก์สินค้า", "วางได้หลายลิงก์ คั่นด้วยคอมมา")
     return urls, None
 
 
 def get_brand_map_input() -> dict:
-    print("\nEnter Watsons brand name(s) and URL(s).")
-    print('Format per line:  "BrandName | https://www.watsons.co.th/en/all-brands/list/…"')
-    print("Enter a blank line when done.\n")
+    ui.head("แบรนด์ของ Watsons",
+            "พิมพ์ 1 แบรนด์ต่อ 1 บรรทัด ในรูป  ชื่อแบรนด์ | ลิงก์\n"
+            "ลิงก์คือหน้าแบรนด์ เช่น https://www.watsons.co.th/en/all-brands/list/…\n"
+            "ครบแล้วกด Enter บรรทัดว่าง 1 ครั้ง")
     brand_map: Dict[str, str] = {}
     while True:
-        entry = safe_input(">> ").strip()
+        entry = ui.read(ui.prompt(), "").strip()
         if not entry:
             break
         if "|" not in entry:
-            print("⚠️  Skipping — expected format:  BrandName | URL")
+            ui.warn("ข้ามบรรทัดนี้ — ต้องเป็นรูป  ชื่อแบรนด์ | ลิงก์")
             continue
         name, url = entry.split("|", 1)
         name, url = name.strip(), url.strip()
         if name and url:
             brand_map[name] = url
+    ui.record("แบรนด์ Watsons", f"{len(brand_map)} แบรนด์: " + ui.truncate(", ".join(brand_map), 50) if brand_map else "—")
     return brand_map
 
 
-def _ask_int(prompt: str, default: int, lo: int, hi: int) -> int:
-    """Whole number between lo and hi; Enter or anything else keeps the default."""
-    raw = safe_input(f"{prompt} [default: {default}]: ").strip()
-    if raw.isdigit() and lo <= int(raw) <= hi:
-        return int(raw)
-    if raw:
-        print(f"   ↳ not a number from {lo} to {hi} — using {default}")
-    return default
+def _ask_int(question: str, default: int, lo: int, hi: int, hint: str = "", zero: str = "") -> int:
+    """Whole number between lo and hi; Enter = default; anything else asks again."""
+    return ui.ask_int(question, default, lo, hi, hint, zero)
 
 
 def _ask_periods(choices) -> List[int]:
     """Periods in days, picked from `choices` (comma separated).
     Enter or ALL = every one (the default)."""
     shown = ", ".join(str(p) for p in choices)
-    raw = safe_input(
-        f"Period(s) in days — {shown}, comma separated, or ALL [default: ALL]: ",
-        default="ALL",
-    ).strip()
+    raw = ui.ask_text("ช่วงเวลา (วัน)", f"เลือกจาก {shown} คั่นด้วยคอมมา · ALL = ทุกช่วง", default="ALL").strip()
     if not raw or raw.upper() == "ALL":
         return list(choices)
     numbers = [int(p) for p in re.findall(r"\d+", raw)]
     ignored = [p for p in numbers if p not in choices]
     if ignored:
-        print(f"   ↳ ignored, not offered by the site: {', '.join(map(str, ignored))}")
+        ui.warn(f"ข้าม {', '.join(map(str, ignored))} — เว็บไม่มีช่วงเวลานี้")
     picked = list(dict.fromkeys(p for p in numbers if p in choices))
     if not picked:
-        print("   ↳ no valid period — using ALL")
+        ui.warn("ไม่มีช่วงเวลาที่ใช้ได้ — ใช้ ALL แทน")
     return picked or list(choices)
+
+
+def _fed(noun: str, count: int) -> None:
+    """The previous step's result is used as this step's input."""
+    ui.info(f"ใช้ {count:,} {noun}จากขั้นก่อนหน้า")
+    ui.record(f"{noun}ที่ใช้", f"{count:,} (จากขั้นก่อนหน้า)")
 
 
 def _is_all_brands_request(urls: List[str]) -> bool:
@@ -513,34 +611,44 @@ def _is_all_brands_request(urls: List[str]) -> bool:
     return any(u.strip().upper() in ("ALL", "*") for u in urls)
 
 
+def _ask_continue(summary: str, skip_what: str) -> bool:
+    """A checkpoint exists: continue from it (True) or start over (False)."""
+    ui.warn("พบงานที่ค้างไว้ — " + summary)
+    return ui.ask_choice(
+        "ทำต่อหรือเริ่มใหม่?",
+        [("1", "ทำต่อ", f"ข้าม{skip_what}ที่เสร็จแล้ว (แนะนำ)"),
+         ("2", "เริ่มใหม่ทั้งหมด", "")],
+        default="1",
+    ) == "1"
+
+
 async def _run_konvy_all_brands() -> Optional[pd.DataFrame]:
     """Ask the all-brands options, then run konvy.run_all_brands()."""
-    print("\nKonvy ALL-brands mode: reads Konvy's brand list (brand.php, ~1,200 brands), then pages through")
-    print("each brand's own page (konvy.com/brand/<name>/, 40 products a page) and checks the count against")
-    print("the number Konvy prints there. Progress is saved after every brand, so it can be stopped and")
-    print("continued. Listing only is quick; with full details it is one page load per product (days).")
-
-    detail = safe_input(
-        "\nCollect full product details too? (y/n) [default: y]\n"
-        "  n = brand + product name + URL only (much faster; details later via action 3): ",
-        default="y",
-    ).strip().lower() not in ("n", "no")
-
-    only = get_list_input("Only these brand names (Enter = every brand):")
-    max_brands = _ask_int("Brands to scrape in this run (0 = all remaining)", 0, 0, 5000) or None
-
-    brands_file = safe_input(
-        "\nBrand list file (.csv/.xlsx with a 'name' column, optional 'slug') — Enter = read Konvy's brand index: "
-    ).strip().strip('"') or None
+    ui.explain(
+        "โหมดทุกแบรนด์ของ Konvy: อ่านรายชื่อแบรนด์จาก brand.php (ราว 1,200 แบรนด์) แล้วไล่เปิดหน้าของแต่ละแบรนด์ "
+        "(konvy.com/brand/<ชื่อ>/ หน้าละ 40 สินค้า) พร้อมเทียบจำนวนสินค้ากับตัวเลขที่ Konvy แสดง",
+        "บันทึกความคืบหน้าทุกครั้งที่จบ 1 แบรนด์ จึงหยุดแล้วทำต่อได้ · เอาแค่รายการจะเร็ว "
+        "แต่ถ้าเอารายละเอียดครบต้องเปิดทีละหน้าสินค้า (ใช้เวลาเป็นวัน)",
+    )
+    detail = ui.ask_yes_no(
+        "เก็บรายละเอียดสินค้าครบด้วยไหม?", default=True,
+        hint="n = ได้แค่แบรนด์ + ชื่อสินค้า + ลิงก์ (เร็วกว่ามาก) แล้วค่อยเติมรายละเอียดด้วยข้อ 3",
+        yes="เก็บครบ", no="เฉพาะรายการ",
+    )
+    only = get_list_input("เฉพาะแบรนด์เหล่านี้", "Enter = ทุกแบรนด์")
+    max_brands = _ask_int("จำนวนแบรนด์ในรอบนี้", 0, 0, 5000, "0 = ทั้งหมดที่เหลือ", zero="ทั้งหมดที่เหลือ") or None
+    brands_file = ui.ask_text(
+        "ไฟล์รายชื่อแบรนด์ (ไม่บังคับ)",
+        "ไฟล์ .csv / .xlsx ที่มีคอลัมน์ name (และ slug ถ้ามี)\nEnter = อ่านรายชื่อจากหน้าแบรนด์ของ Konvy",
+        strip_quotes=True,
+    ) or None
 
     resume = False
     saved = konvy.all_brands_checkpoint_summary(detail)
     if saved:
-        print(f"\n💾 Earlier run from {saved['last_collected']}: {saved['brands_done']:,} brand(s) done, "
-              f"{saved['products']:,} product(s)")
-        resume = safe_input(
-            "Continue from it and skip those brands? (y/n) [default: y]: ", default="y"
-        ).strip().lower() in ("", "y", "yes")
+        resume = _ask_continue(
+            f"เมื่อ {saved['last_collected']} · เสร็จแล้ว {saved['brands_done']:,} แบรนด์ · {saved['products']:,} สินค้า",
+            "แบรนด์")
 
     return await konvy.run_all_brands(
         detail=detail, only=only or None, max_brands=max_brands, resume=resume,
@@ -550,29 +658,27 @@ async def _run_konvy_all_brands() -> Optional[pd.DataFrame]:
 
 async def _run_watsons_all_brands() -> Optional[pd.DataFrame]:
     """Ask the all-brands options, then run watsons.run_all_brands()."""
-    print("\nWatsons ALL-brands mode: walks Watsons' whole brand list (~755 brands), one brand page")
-    print("after another; every page (brand pages and product pages) is ~10 s apart (robots.txt")
-    print("Crawl-delay 10). Progress is saved after every brand, so it can be stopped and continued —")
-    print("a full run with details spans several days. If Watsons blocks, it pauses 15/30/60 min and")
-    print("carries on by itself. robots.txt also asks for visits 04:00–08:45 UTC (11:00–15:45 Thai time).")
-
-    detail = safe_input(
-        "\nCollect full product details too? (y/n) [default: y]\n"
-        "  n = brand + product name + URL only (much faster; details later via action 3): ",
-        default="y",
-    ).strip().lower() not in ("n", "no")
-
-    only = get_list_input("Only these brand names (Enter = every brand):")
-    max_brands = _ask_int("Brands to scrape in this run (0 = all remaining)", 0, 0, 5000) or None
+    ui.explain(
+        "โหมดทุกแบรนด์ของ Watsons: ไล่ตามรายชื่อแบรนด์ทั้งหมด (ราว 755 แบรนด์) ทีละหน้าแบรนด์ "
+        "ทุกหน้า (ทั้งหน้าแบรนด์และหน้าสินค้า) ห่างกัน ~10 วินาที ตาม Crawl-delay 10 ใน robots.txt",
+        "บันทึกความคืบหน้าทุกครั้งที่จบ 1 แบรนด์ จึงหยุดแล้วทำต่อได้ — ถ้าเอารายละเอียดครบจะใช้เวลาหลายวัน "
+        "ถ้า Watsons บล็อก ระบบจะพัก 15/30/60 นาทีแล้วทำต่อเอง",
+        "robots.txt ยังขอให้เข้าช่วง 04:00–08:45 UTC (11:00–15:45 เวลาไทย)",
+    )
+    detail = ui.ask_yes_no(
+        "เก็บรายละเอียดสินค้าครบด้วยไหม?", default=True,
+        hint="n = ได้แค่แบรนด์ + ชื่อสินค้า + ลิงก์ (เร็วกว่ามาก) แล้วค่อยเติมรายละเอียดด้วยข้อ 3",
+        yes="เก็บครบ", no="เฉพาะรายการ",
+    )
+    only = get_list_input("เฉพาะแบรนด์เหล่านี้", "Enter = ทุกแบรนด์")
+    max_brands = _ask_int("จำนวนแบรนด์ในรอบนี้", 0, 0, 5000, "0 = ทั้งหมดที่เหลือ", zero="ทั้งหมดที่เหลือ") or None
 
     resume = False
     saved = watsons.all_brands_checkpoint_summary(detail)
     if saved:
-        print(f"\n💾 Earlier run from {saved['last_collected']}: {saved['brands_done']:,} brand(s) done, "
-              f"{saved['products']:,} product(s)")
-        resume = safe_input(
-            "Continue from it and skip those brands? (y/n) [default: y]: ", default="y"
-        ).strip().lower() in ("", "y", "yes")
+        resume = _ask_continue(
+            f"เมื่อ {saved['last_collected']} · เสร็จแล้ว {saved['brands_done']:,} แบรนด์ · {saved['products']:,} สินค้า",
+            "แบรนด์")
 
     return await watsons.run_all_brands(
         detail=detail, only=only or None, max_brands=max_brands, resume=resume,
@@ -581,95 +687,106 @@ async def _run_watsons_all_brands() -> Optional[pd.DataFrame]:
 
 async def _run_namshi_whole_site() -> Optional[pd.DataFrame]:
     """Ask the whole-site options, then run namshi.run_whole_site()."""
-    print("\nNamshi WHOLE-SITE mode: every product of the UAE storefront, read from the public listing pages.")
-    print("⚠️  Namshi's front end tells automated clients from people. Pages are loaded in a real Chrome window")
-    print("(Playwright; it must stay open — minimising is fine, closing it stops the run) and nothing is disguised.")
-    print("In the last test on the developer's PC (2026-12-14) it served only the first page or two and then refused")
-    print("the session, so a long run could not get through; the run stops after a few unanswered pages and keeps")
-    print("what it has. It may work on another network.")
-    print("It is big — women-clothing alone shows ~159,000 products, kids ~65,000, home ~23,000 — at ~60 per")
-    print("page, ~1.8 MB per page, 3–5 s apart: expect MANY hours (likely over a day) and several GB of traffic")
-    print("for everything. Every listing is saved as soon as it is read, so you can stop (Ctrl+C) and continue.")
-    print("A listing the site counts above ~10,000 is split into sub-categories, then brands; whatever still")
-    print("cannot be read in full is listed in the coverage file. Price / sales tags are as of each page's moment.")
-    if safe_input("\nTry anyway? (y/n) [default: n]: ", default="n").strip().lower() not in ("y", "yes"):
-        print("   Cancelled — nothing was collected.")
+    ui.explain("โหมดทั้งเว็บของ Namshi: อ่านสินค้าทุกชิ้นของหน้าร้าน UAE จากหน้ารายการที่เปิดให้ทุกคนดู")
+    ui.attention(
+        "Namshi แยกคนออกจากโปรแกรมอัตโนมัติ",
+        "หน้าเว็บจะเปิดในหน้าต่าง Chrome จริง (Playwright) — ต้องเปิดค้างไว้ ย่อได้ แต่ถ้าปิดงานจะหยุด "
+        "และไม่มีการปลอมตัวใด ๆ",
+        "ครั้งล่าสุดที่ลองบนเครื่องของผู้พัฒนา (2026-12-14) เว็บให้อ่านแค่หน้าแรก ๆ แล้วปฏิเสธ session "
+        "จึงทำงานยาวไม่ได้ — งานจะหยุดเองเมื่อหลายหน้าไม่ตอบ และเก็บเท่าที่ได้ไว้ · อาจใช้ได้บนเครือข่ายอื่น",
+    )
+    ui.explain(
+        "ขนาดใหญ่มาก: women-clothing อย่างเดียวราว 159,000 ชิ้น, kids ~65,000, home ~23,000 · "
+        "หน้าละ ~60 ชิ้น ~1.8 MB ห่างกัน 3–5 วินาที — ถ้าเอาทั้งเว็บคาดว่าเป็นหลายชั่วโมง (น่าจะเกินวัน) "
+        "และใช้ข้อมูลหลาย GB · ทุกหน้ารายการบันทึกทันทีที่อ่านเสร็จ จึงหยุด (Ctrl+C) แล้วทำต่อได้",
+        "รายการที่เว็บนับเกิน ~10,000 ชิ้นจะถูกแยกเป็นหมวดย่อย แล้วเป็นแบรนด์ · ส่วนที่ยังอ่านไม่ครบจะอยู่ในไฟล์ coverage · "
+        "ราคาและป้ายยอดขายเป็นของตอนที่อ่านแต่ละหน้า",
+    )
+    if not ui.ask_yes_no("ยังจะลองทำไหม?", default=False):
+        ui.info("ยกเลิกแล้ว — ยังไม่ได้เก็บข้อมูล")
         return None
-    print(f"Departments: {', '.join(namshi.SITE_SEEDS)}")
-    only = get_list_input("Only these departments (e.g. women-beauty , men-beauty; Enter = all):")
+    only = get_list_input(
+        "เฉพาะแผนกเหล่านี้",
+        f"แผนกที่มี: {', '.join(namshi.SITE_SEEDS)}\nเช่น women-beauty, men-beauty · Enter = ทุกแผนก")
 
-    verify = safe_input(
-        "\nAfterwards check every brand on the brand index for products the category split missed? (y/n) [default: y]\n"
-        "  (about 1,600 extra requests ≈ 2 hours; any brand with a gap is read in full): ",
-        default="y",
-    ).strip().lower() in ("", "y", "yes")
+    verify = ui.ask_yes_no(
+        "ตรวจทุกแบรนด์ในดัชนีหลังเก็บเสร็จไหม?", default=True,
+        hint="หาสินค้าที่การแยกหมวดตกหล่น · ราว 1,600 request ≈ 2 ชั่วโมง · แบรนด์ที่ยังขาดจะถูกอ่านให้ครบ",
+        yes="ตรวจ", no="ไม่ตรวจ",
+    )
 
     resume = False
     saved = namshi.site_checkpoint_summary()
     if saved:
-        print(f"\n💾 Earlier whole-site run from {saved['last_collected']}: {saved['listings_done']:,} listing(s) done, "
-              f"{saved['products']:,} product(s)")
-        resume = safe_input(
-            "Continue from it and skip those listings? (y/n) [default: y]: ", default="y"
-        ).strip().lower() in ("", "y", "yes")
+        resume = _ask_continue(
+            f"เมื่อ {saved['last_collected']} · เสร็จแล้ว {saved['listings_done']:,} รายการ · {saved['products']:,} สินค้า",
+            "รายการ")
 
     return await namshi.run_whole_site(seeds=only or None, verify_brands=verify, resume=resume)
 
 
 async def _run_trendyol_sweep(default_scope: List[str]) -> Optional[pd.DataFrame]:
     """Ask the sweep options, show what the scope matches, then run trendyol.run_whole_site()."""
-    print("\nTrendyol SWEEP mode: many categories in one go, chosen from Trendyol's own sitemap of ~3,700 categories.")
-    print("It is NOT the whole catalogue (tens of millions of products): the site lets a category be read only to its")
-    print("138th page (~5,000 products). A category showing more is also read as its brand-in-category pages.")
-    print("Pages are 36 products, 3–6 s apart — a beauty sweep takes many hours, ALL takes weeks; every finished")
-    print("category is saved, so you can stop (Ctrl+C) and continue. Trendyol's terms are reported to forbid automated")
-    print("extraction without written consent (not read by this tool) — check them before using the data.")
-    print("\nScope:  BEAUTY = beauty / personal-care words in the category names (makyaj, cilt-bakim, sac-bakim, parfum, …)")
-    print("        ALL    = every category        or words / slugs / ids, e.g.  sampuan , makyaj-x-c100 , 100")
-    scope = get_list_input(f"Scope [Enter = {', '.join(default_scope)}]:") or list(default_scope)
+    ui.explain(
+        "โหมดกวาดหลายหมวดของ Trendyol: เลือกหมวดจากแผนผังเว็บ (sitemap) ของ Trendyol เอง ราว 3,700 หมวด",
+        "ไม่ใช่ทั้งแคตตาล็อก (หลายสิบล้านชิ้น): เว็บให้อ่านแต่ละหมวดได้ถึงหน้าที่ 138 (~5,000 ชิ้น) เท่านั้น "
+        "หมวดที่มีมากกว่านั้นจะถูกอ่านเป็นหน้าแบรนด์ในหมวดด้วย",
+        "หน้าละ 36 ชิ้น ห่างกัน 3–6 วินาที — กวาดหมวดความงามใช้เวลาหลายชั่วโมง, ALL ใช้เวลาเป็นสัปดาห์ · "
+        "ทุกหมวดที่เสร็จจะถูกบันทึก หยุด (Ctrl+C) แล้วทำต่อได้",
+    )
+    ui.attention(
+        "เงื่อนไขการใช้งานของ Trendyol",
+        "มีรายงานว่าเงื่อนไขห้ามดึงข้อมูลอัตโนมัติโดยไม่ได้รับความยินยอมเป็นลายลักษณ์อักษร "
+        "(โปรแกรมนี้ไม่ได้อ่านเงื่อนไขนั้น) — ตรวจสอบก่อนนำข้อมูลไปใช้",
+    )
+    scope = get_list_input(
+        "ขอบเขต",
+        "BEAUTY = หมวดที่ชื่อเกี่ยวกับความงาม/ของใช้ส่วนตัว (makyaj, cilt-bakim, sac-bakim, parfum, …)\n"
+        "ALL = ทุกหมวด · หรือพิมพ์คำ / slug / id เช่น sampuan , makyaj-x-c100 , 100",
+        default=default_scope,
+    )
 
     matched = await trendyol.list_site_categories(scope)
     if not matched:
-        print("❌ Nothing matched (or the category sitemap could not be read).")
+        ui.fail("ไม่พบหมวดที่ตรงกัน (หรืออ่านแผนผังหมวดของเว็บไม่ได้)")
         return None
-    print(f"\n{len(matched):,} categor(ies) match {', '.join(scope)}; the first ones:")
+    print()
+    ui.ok(f"{len(matched):,} หมวดตรงกับ {', '.join(scope)} — แสดงหมวดแรก ๆ:")
     for slug, cid in matched[:30]:
-        print(f"   {cid:>7}  {slug}")
+        print(f"      {cid:>7}  {slug}")
     if len(matched) > 30:
-        print(f"   … and {len(matched) - 30:,} more (the full list is saved when the run starts)")
-    if safe_input(f"\nSweep these {len(matched):,} categories? (y/n) [default: n]: ", default="n").strip().lower() not in ("y", "yes"):
-        print("   Cancelled — nothing was collected.")
+        print(f"      … และอีก {len(matched) - 30:,} หมวด (บันทึกรายการเต็มตอนเริ่มงาน)")
+    if not ui.ask_yes_no(f"กวาด {len(matched):,} หมวดนี้ไหม?", default=False):
+        ui.info("ยกเลิกแล้ว — ยังไม่ได้เก็บข้อมูล")
         return None
 
-    split = safe_input(
-        "Read a category that shows more than 4,968 products as its brand-in-category pages too? (y/n) [default: y]\n"
-        "  (downloads ~100 MB of sitemaps once; many more pages, but reaches beyond the first ~5,000): ",
-        default="y",
-    ).strip().lower() in ("", "y", "yes")
+    split = ui.ask_yes_no(
+        "หมวดที่มีเกิน 4,968 ชิ้น ให้อ่านเป็นหน้าแบรนด์ในหมวดด้วยไหม?", default=True,
+        hint="ดาวน์โหลด sitemap ราว 100 MB ครั้งเดียว · ได้หน้ามากขึ้นมาก แต่ไปไกลกว่า ~5,000 ชิ้นแรกได้",
+        yes="อ่านด้วย", no="ไม่อ่าน",
+    )
 
     resume = False
     saved = trendyol.site_checkpoint_summary()
     if saved:
-        print(f"\n💾 Earlier sweep from {saved['last_collected']}: {saved['listings_done']:,} categor(ies) done, "
-              f"{saved['products']:,} product(s)")
-        resume = safe_input(
-            "Continue from it and skip those categories? (y/n) [default: y]: ", default="y"
-        ).strip().lower() in ("", "y", "yes")
+        resume = _ask_continue(
+            f"เมื่อ {saved['last_collected']} · เสร็จแล้ว {saved['listings_done']:,} หมวด · {saved['products']:,} สินค้า",
+            "หมวด")
 
     return await trendyol.run_whole_site(scope, split_by_brand=split, resume=resume)
 
 
 def _ask_resume(scraper, site: str, kind: str) -> bool:
-    """Offer to continue a Superdrug/Tesco listing/detail/review run from its checkpoint."""
+    """Offer to continue a listing / detail / review run from its checkpoint."""
     saved = scraper.checkpoint_summary(kind)
     if not saved:
         return False
-    what = (f"keyword(s): {', '.join(saved['keywords'])}" if kind == "listing" and saved.get("keywords")
-            else f"{saved['products']:,} product(s)")
-    print(f"\n💾 {site} {kind} checkpoint from {saved['last_collected']}: {saved['rows']:,} rows for {what}")
-    skip = "keywords" if kind == "listing" else "products"
-    answer = safe_input(f"Continue from it and skip those {skip}? (y/n) [default: y]: ", default="y")
-    return answer.strip().lower() in ("", "y", "yes")
+    kinds = {"listing": "รายการสินค้า", "detail": "รายละเอียด", "review": "รีวิว"}
+    what = (f"คำค้น {', '.join(saved['keywords'])}" if kind == "listing" and saved.get("keywords")
+            else f"{saved['products']:,} สินค้า")
+    skip = "คำค้น/เป้าหมาย" if kind == "listing" else "สินค้า"
+    return _ask_continue(
+        f"{site} · {kinds.get(kind, kind)} · เมื่อ {saved['last_collected']} · {saved['rows']:,} แถว · {what}", skip)
 
 
 def _make_timestamp() -> str:
@@ -732,9 +849,9 @@ def _ask_multybeauty_detail_count(df_list: pd.DataFrame) -> pd.DataFrame:
     if total <= 300:
         return df_unique
     minutes = total * 1.5 / 60
-    print(f"\nDetails take ~1.5 s per product — all {total:,} ≈ {minutes:.0f} min "
-          "(stoppable; resume with action 3 later).")
-    n_open = _ask_int("Open details for how many (best sellers first, 0 = skip)", total, 0, total)
+    ui.warn(f"รายละเอียดใช้ ~1.5 วินาที/ชิ้น — ทั้ง {total:,} ชิ้น ≈ {minutes:.0f} นาที "
+            "(หยุดได้ แล้วทำต่อด้วยข้อ 3 ทีหลัง)")
+    n_open = _ask_int("เปิดรายละเอียดกี่ชิ้น", total, 0, total, "เรียงขายดีสุดก่อน · 0 = ข้าม", zero="ข้าม")
     return df_unique.head(n_open)
 
 
@@ -754,40 +871,47 @@ def _ask_detail_count(df_list: pd.DataFrame, site: str, seconds_each: float, ask
     total = len(df_unique)
     if total <= ask_above:
         return df_unique
-    print(f"\n{site} product pages take ~{seconds_each:g} s each — all {total:,} ≈ {total * seconds_each / 60:.0f} min "
-          "(stoppable; resume with action 3 later).")
-    n_open = _ask_int("Open details for how many (top of the list first, 0 = skip)", total, 0, total)
+    ui.warn(f"หน้าสินค้าของ {site} ใช้ ~{seconds_each:g} วินาที/หน้า — ทั้ง {total:,} ชิ้น ≈ "
+            f"{total * seconds_each / 60:.0f} นาที (หยุดได้ แล้วทำต่อด้วยข้อ 3 ทีหลัง)")
+    n_open = _ask_int("เปิดรายละเอียดกี่ชิ้น", total, 0, total, "นับจากต้นรายการ · 0 = ข้าม", zero="ข้าม")
     return df_unique.head(n_open)
 
 
 def _ask_pchome_options() -> tuple:
     """(max products per keyword, sort key) for PChome searches."""
-    print("\nPChome returns at most 2,000 products per keyword (20 per page, ~2 s per page).")
-    limit = _ask_int("Max products per keyword (0 = everything the site gives)", 200, 0, 2000)
+    limit = _ask_int("จำนวนสินค้าสูงสุดต่อคำค้น", 200, 0, 2000,
+                     "PChome ให้ได้สูงสุด 2,000 ชิ้นต่อคำค้น (หน้าละ 20 · ~2 วินาที/หน้า)\n0 = เท่าที่เว็บให้",
+                     zero="เท่าที่เว็บให้")
     keys = list(pchome.SORTS)
-    print("Sort:  " + "   ".join(f"[{i}] {pchome.SORTS[k][1]}" for i, k in enumerate(keys, 1)))
-    pick = _ask_int("Choose sort", keys.index(pchome.DEFAULT_SORT) + 1, 1, len(keys))
-    return (limit or None), keys[pick - 1]
+    pick = ui.ask_choice(
+        "เรียงตาม",
+        [(str(i), pchome.SORTS[k][1], "") for i, k in enumerate(keys, 1)],
+        default=str(keys.index(pchome.DEFAULT_SORT) + 1),
+    )
+    return (limit or None), keys[int(pick) - 1]
 
 
 def _ask_lemon8_resume(kind: str) -> bool:
-    """Offer to continue a Lemon8 feed / detail run from its checkpoint."""
+    """Offer to continue a Lemon8 feed / scan / detail / comment run from its checkpoint."""
     saved = lemon8.checkpoint_summary(kind)
     if not saved:
         return False
     if kind == "feed":
         what = ", ".join(f"{feed} {n:,}" for feed, n in (saved.get("feeds") or {}).items())
-        print(f"\n💾 Lemon8 feed checkpoint from {saved['last_collected']}: {saved['rows']:,} post rows ({what})")
-        question = "Keep those posts and top each feed up to the new limit? (y/n) [default: y]: "
-    elif kind == "scan":
-        print(f"\n💾 Lemon8 keyword-scan checkpoint from {saved['last_collected']}: "
-              f"{saved.get('brands', saved['rows']):,} brand(s) / keyword(s) done")
-        question = "Continue from it and skip those brands? (y/n) [default: y]: "
-    else:
-        rows = f"{saved['rows']:,} comment rows from " if kind == "comment" else ""
-        print(f"\n💾 Lemon8 {kind} checkpoint from {saved['last_collected']}: {rows}{saved['posts']:,} post(s)")
-        question = "Continue from it and skip those posts? (y/n) [default: y]: "
-    return safe_input(question, default="y").strip().lower() in ("", "y", "yes")
+        ui.warn(f"พบงานที่ค้างไว้ — ฟีด · เมื่อ {saved['last_collected']} · {saved['rows']:,} โพสต์ ({what})")
+        return ui.ask_choice(
+            "ทำต่อหรือเริ่มใหม่?",
+            [("1", "ทำต่อ", "เก็บโพสต์เดิมไว้ แล้วเติมแต่ละฟีดให้ถึงจำนวนใหม่ (แนะนำ)"),
+             ("2", "เริ่มใหม่ทั้งหมด", "")],
+            default="1",
+        ) == "1"
+    if kind == "scan":
+        return _ask_continue(
+            f"สแกนแบรนด์/คำค้น · เมื่อ {saved['last_collected']} · เสร็จแล้ว {saved.get('brands', saved['rows']):,} รายการ",
+            "แบรนด์")
+    rows = f"{saved['rows']:,} แถวคอมเมนต์ จาก " if kind == "comment" else ""
+    label = "คอมเมนต์" if kind == "comment" else "รายละเอียดโพสต์"
+    return _ask_continue(f"{label} · เมื่อ {saved['last_collected']} · {rows}{saved['posts']:,} โพสต์", "โพสต์")
 
 
 def _ask_lemon8_post_count(df_posts: pd.DataFrame, task: str, seconds_each: float,
@@ -802,37 +926,41 @@ def _ask_lemon8_post_count(df_posts: pd.DataFrame, task: str, seconds_each: floa
     if total <= ask_above:
         return df_unique
     minutes = total * seconds_each / 60
-    order = f"most {col.replace('comments', 'commented').replace('likes', 'liked')} first" if col else "in file order"
-    print(f"\n{task} take ~{seconds_each:g} s per post — all {total:,} ≈ {minutes:.0f} min "
-          "(stoppable; resume later).")
-    n_open = _ask_int(f"How many posts ({order}, 0 = skip)", total, 0, total)
+    order = {"comments": "คอมเมนต์เยอะสุดก่อน", "likes": "ไลก์เยอะสุดก่อน"}.get(col, "ตามลำดับในไฟล์")
+    ui.warn(f"{task} ใช้ ~{seconds_each:g} วินาที/โพสต์ — ทั้ง {total:,} โพสต์ ≈ {minutes:.0f} นาที "
+            "(หยุดได้ แล้วทำต่อทีหลัง)")
+    n_open = _ask_int("เปิดกี่โพสต์", total, 0, total, f"{order} · 0 = ข้าม", zero="ข้าม")
     return df_unique.head(n_open)
 
 
 def _get_lemon8_posts_input() -> Optional[pd.DataFrame]:
     """Lemon8 posts for action 3 typed in, or read from a file with a post_url / post_id column."""
-    print("\nLemon8 posts: paste post URLs / ids, or give a file (.xlsx/.csv) with a")
-    print("post_url, product_url or post_id column (e.g. a lemon8_feed_*.xlsx from action 6).")
-    print("  1. Paste URL(s) / id(s) (comma separated)")
-    print("  2. Load from a file")
-    if safe_input("Enter choice (1 or 2) [default: 1]: ", default="1").strip() == "2":
-        path = Path(safe_input("Enter full path to file: ").strip().strip('"').strip("'"))
-        if not path.exists():
-            print(f"❌ File not found: {path}")
+    how = ui.ask_choice(
+        "โพสต์ Lemon8 ที่จะใช้",
+        [("1", "วาง URL / id ของโพสต์", "คั่นด้วยคอมมา"),
+         ("2", "เลือกไฟล์", "ไฟล์ .xlsx / .csv ที่มีคอลัมน์ post_url, product_url หรือ post_id "
+                            "(เช่น lemon8_feed_*.xlsx จากข้อ 6)")],
+        default="1",
+    )
+    if how == "2":
+        raw = ui.ask_text("ที่อยู่ไฟล์ (path)", strip_quotes=True)
+        path = Path(raw)
+        if not raw or not path.exists():
+            ui.fail(f"ไม่พบไฟล์: {raw or '(ว่าง)'}")
             return None
         try:
             converters = {c: str for c in ("post_id", "author_id")}
             df = (pd.read_excel(path, converters=converters) if path.suffix.lower() in (".xlsx", ".xls")
                   else pd.read_csv(path, dtype=converters))
         except Exception as exc:
-            print(f"❌ Failed to read '{path}': {exc}")
+            ui.fail(f"อ่านไฟล์ '{path}' ไม่ได้: {exc}")
             return None
         if not {"post_url", "product_url", "post_id"} & set(df.columns):
-            print(f"❌ '{path.name}' has no post_url / product_url / post_id column. Found: {df.columns.tolist()}")
+            ui.fail(f"'{path.name}' ไม่มีคอลัมน์ post_url / product_url / post_id (มี: {', '.join(map(str, df.columns))})")
             return None
-        print(f"✅ Loaded {len(df):,} row(s) from '{path.name}'")
+        ui.ok(f"อ่านไฟล์ '{path.name}' แล้ว {len(df):,} แถว")
         return df
-    urls = get_list_input("Enter Lemon8 post URL(s) / id(s):")
+    urls = get_list_input("URL / id ของโพสต์ Lemon8", "วางได้หลายรายการ คั่นด้วยคอมมา")
     return pd.DataFrame({"post_url": urls}) if urls else None
 
 
@@ -843,6 +971,22 @@ def _label_from_superdrug(targets: List[str]) -> str:
         match = re.search(r"/([^/]+)/(?:b|c)/", t)
         names.append(match.group(1) if match else t)
     return _label_from_keywords(names)
+
+
+def _task_label(function_name: str = "") -> str:
+    """Name of the task now running (a run_product_detail() inside action 1 is still 'details')."""
+    action = _TASK_OF_FUNCTION.get(function_name, int(_RUN["action"]))
+    return cli_text.action_name(action, str(_RUN["platform"]), STEPS.get(action, {}).get("name", ""))
+
+
+def _review_before_run(function_name: str) -> None:
+    """The check-before-start screen: what is about to run and what was answered. n cancels."""
+    platform = str(_RUN["platform"])
+    action = _TASK_OF_FUNCTION.get(function_name, int(_RUN["action"]))
+    rows = [("เว็บ", _label_of(platform)), ("งาน", f"{_task_label(function_name)} (ข้อ {action})")]
+    rows += ui.take_answers()
+    if not ui.review(["Scraper Agent", _label_of(platform)], rows):
+        raise ui.Cancelled
 
 
 # ════════════════════════════════════════════════════════════════════════════════
@@ -864,10 +1008,10 @@ def _save_combined_excel(
     has_review = df_review is not None and not df_review.empty
 
     if not any([has_shop, has_detail, has_review]):
-        print("ℹ️  No DataFrames available — skipping combined output.")
+        ui.info("ไม่มีข้อมูลให้รวม — ข้ามไฟล์รวม")
         return
     if sum([has_shop, has_detail, has_review]) < 2:
-        print("ℹ️  Only one data source collected — no combined file needed.")
+        ui.info("เก็บข้อมูลได้ชุดเดียว — ไม่ต้องทำไฟล์รวม")
         return
 
     base     = _build_filename(platform, selected_actions, context_label)
@@ -917,13 +1061,10 @@ def _save_combined_excel(
         for sheet_name, df_s in sheets.items():
             df_s.to_excel(writer, sheet_name=sheet_name, index=False)
 
-    print("\n" + "=" * 60)
-    print("📦 COMBINED OUTPUT SAVED")
-    print(f"📁 File  : {out_path}")
-    print(f"📋 Sheets: {list(sheets.keys())}")
+    ui.heading("ไฟล์รวม (Combined)")
+    ui.ok(f"บันทึกแล้ว: {out_path}")
     for name, df_s in sheets.items():
-        print(f"   • {name:<20} {len(df_s):>6,} rows  |  {df_s.shape[1]} cols")
-    print("=" * 60)
+        print(f"      {name:<18} {len(df_s):>7,} แถว · {df_s.shape[1]} คอลัมน์")
 
 
 # ════════════════════════════════════════════════════════════════════════════════
@@ -946,31 +1087,31 @@ async def run_auto_pipeline(memory_path: Path = MEMORY_FILE) -> None:
 
     data = load_memory_file(memory_path)
     if data is None:
-        print("❌ Cannot proceed without memory file.  Falling back to manual mode.\n")
+        ui.fail("ไม่มีไฟล์รายการ — เปลี่ยนไปโหมดเลือกเอง")
         await run_manual_pipeline()
         return
 
     # ── Show what URLs were found ─────────────────────────────────────────────
-    print("\n📋 URLs found in memory file:")
+    print()
+    ui.section("รายการที่พบในไฟล์")
     platform_urls: Dict[str, List[str]] = {}
     for platform in PLATFORM_URL_KEYS:
         urls = extract_urls_for_platform(data, platform)
         platform_urls[platform] = urls
         key = PLATFORM_URL_KEYS[platform]
-        status = f"{len(urls)} URL(s)" if urls else "— not found / empty"
-        print(f"   {platform.capitalize():<10}  [{key}]  {status}")
+        status = f"{len(urls)} รายการ" if urls else ui.paint("ไม่มี", "dim")
+        print(f"   {ui.pad(_label_of(platform), 14)}{ui.pad(ui.paint(f'[{key}]', 'dim'), 22)}{status}")
         for u in urls:
-            print(f"               {u}")
+            print("        " + ui.paint(u, "dim"))
 
     active = [p for p, urls in platform_urls.items() if urls]
     if not active:
-        print("\n⚠️  No URLs found for any platform.  Nothing to scrape.")
+        ui.warn("ไม่พบรายการของเว็บใดเลยในไฟล์ — ไม่มีอะไรให้เก็บ")
         return
 
-    print(f"\n▶  Will scrape: {', '.join(p.capitalize() for p in active)}")
-    confirm = safe_input("\nProceed? (y/n) [default: y]: ", default="y").strip().lower()
-    if confirm in ("n", "no"):
-        print("Aborted.")
+    if not ui.ask_yes_no("เริ่มเก็บข้อมูลเลยไหม?", default=True,
+                         hint="จะเก็บจาก: " + ", ".join(_label_of(p) for p in active)):
+        ui.info("ยกเลิกแล้ว")
         return
 
     # ── Shopee ────────────────────────────────────────────────────────────────
@@ -984,16 +1125,16 @@ async def run_auto_pipeline(memory_path: Path = MEMORY_FILE) -> None:
         try:
             df_shop = await shopee.run_shop_products(shop_urls)
         except Exception as exc:
-            print(f"❌ Shopee action 2 error: {exc}")
+            ui.fail(f"Shopee action 2 ผิดพลาด: {exc}")
 
         if df_shop is not None and not df_shop.empty and "product_url" in df_shop.columns:
             product_urls = df_shop["product_url"].dropna().unique().tolist()
-            print(f"\n✅ {len(product_urls)} product URL(s) collected from Shopee shops.")
+            ui.ok(f"เก็บลิงก์สินค้าได้ {len(product_urls):,} ลิงก์จากร้านของ Shopee")
             print_header("🟧 Shopee — Action 3: Product Details")
             try:
                 df_detail = await shopee.run_product_detail(product_urls)
             except Exception as exc:
-                print(f"❌ Shopee action 3 error: {exc}")
+                ui.fail(f"Shopee action 3 ผิดพลาด: {exc}")
 
         _save_combined_excel(
             platform="shopee",
@@ -1015,15 +1156,15 @@ async def run_auto_pipeline(memory_path: Path = MEMORY_FILE) -> None:
         try:
             df_shop_lz = await lazada.run_product_by_shop(shop_urls)
         except Exception as exc:
-            print(f"❌ Lazada action 2 error: {exc}")
+            ui.fail(f"Lazada action 2 ผิดพลาด: {exc}")
 
         if df_shop_lz is not None and not df_shop_lz.empty:
-            print(f"\n✅ {len(df_shop_lz):,} product(s) collected from Lazada shops.")
+            ui.ok(f"เก็บได้ {len(df_shop_lz):,} สินค้าจาก Lazada shops")
             print_header("🟦 Lazada — Action 3: Product Details")
             try:
                 df_detail_lz = await lazada.run_product_detail(df_product=df_shop_lz)
             except Exception as exc:
-                print(f"❌ Lazada action 3 error: {exc}")
+                ui.fail(f"Lazada action 3 ผิดพลาด: {exc}")
 
         _save_combined_excel(
             platform="lazada",
@@ -1044,21 +1185,21 @@ async def run_auto_pipeline(memory_path: Path = MEMORY_FILE) -> None:
             try:
                 df_watsons = await _run_watsons_all_brands()
             except Exception as exc:
-                print(f"❌ Watsons all-brands error: {exc}")
+                ui.fail(f"Watsons all-brands ผิดพลาด: {exc}")
         else:
             print_header("🟩 Watsons — Action 2: Brand Products + Details")
             brand_map = _build_watsons_brand_map(platform_urls["watsons"])
 
-            print("\n  Brand map inferred from URLs:")
+            print()
+            ui.section("แบรนด์ที่เดาจากลิงก์")
             for name, url in brand_map.items():
-                print(f"    • {name:<30} {url}")
+                print(f"   {ui.pad(name, 30)}{ui.paint(url, 'dim')}")
 
             # Allow the user to rename brands before scraping
-            edit = safe_input("\n  Edit brand names? (y/n) [default: n]: ", default="n").strip().lower()
-            if edit in ("y", "yes"):
+            if ui.ask_yes_no("แก้ชื่อแบรนด์ก่อนเริ่มไหม?", default=False):
                 new_map: Dict[str, str] = {}
                 for name, url in brand_map.items():
-                    new_name = safe_input(f"    Rename '{name}' (leave blank to keep): ").strip()
+                    new_name = ui.ask_text(f"ชื่อใหม่ของ '{name}'", "Enter = ใช้ชื่อเดิม").strip()
                     new_map[new_name if new_name else name] = url
                 brand_map = new_map
 
@@ -1069,12 +1210,12 @@ async def run_auto_pipeline(memory_path: Path = MEMORY_FILE) -> None:
                 # details + description in a single pass — no separate action 3 needed.
                 df_watsons = await watsons.run_brand_url(brand_map)
             except Exception as exc:
-                print(f"❌ Watsons action 2 error: {exc}")
+                ui.fail(f"Watsons action 2 ผิดพลาด: {exc}")
 
         if df_watsons is not None and not df_watsons.empty:
-            print(f"\n✅ {len(df_watsons):,} product(s) collected from Watsons.")
+            ui.ok(f"เก็บได้ {len(df_watsons):,} สินค้าจาก Watsons")
         else:
-            print("\n⚠️  No Watsons products were collected.")
+            ui.warn("ไม่ได้สินค้าจาก Watsons เลย")
 
     # ── Konvy ─────────────────────────────────────────────────────────────────
     if "konvy" in active:
@@ -1093,12 +1234,12 @@ async def run_auto_pipeline(memory_path: Path = MEMORY_FILE) -> None:
                 # available via the manual pipeline for now.
                 df_konvy = await konvy.run_search_keyword(keywords)
         except Exception as exc:
-            print(f"❌ Konvy error: {exc}")
+            ui.fail(f"Konvy ผิดพลาด: {exc}")
 
         if df_konvy is not None and not df_konvy.empty:
-            print(f"\n✅ {len(df_konvy):,} product(s) collected from Konvy.")
+            ui.ok(f"เก็บได้ {len(df_konvy):,} สินค้าจาก Konvy")
         else:
-            print("\n⚠️  No Konvy products were collected.")
+            ui.warn("ไม่ได้สินค้าจาก Konvy เลย")
 
     # ── Pinduoduo ─────────────────────────────────────────────────────────────
     if "pinduoduo" in active:
@@ -1108,12 +1249,12 @@ async def run_auto_pipeline(memory_path: Path = MEMORY_FILE) -> None:
         try:
             df_pinduoduo = await pinduoduo.run_search_keyword(platform_urls["pinduoduo"])
         except Exception as exc:
-            print(f"❌ Pinduoduo error: {exc}")
+            ui.fail(f"Pinduoduo ผิดพลาด: {exc}")
 
         if df_pinduoduo is not None and not df_pinduoduo.empty:
-            print(f"\n✅ {len(df_pinduoduo):,} product(s) collected from Pinduoduo.")
+            ui.ok(f"เก็บได้ {len(df_pinduoduo):,} สินค้าจาก Pinduoduo")
         else:
-            print("\n⚠️  No Pinduoduo products were collected.")
+            ui.warn("ไม่ได้สินค้าจาก Pinduoduo เลย")
 
     # ── Taobao ────────────────────────────────────────────────────────────────
     if "taobao" in active:
@@ -1123,12 +1264,12 @@ async def run_auto_pipeline(memory_path: Path = MEMORY_FILE) -> None:
         try:
             df_taobao = await taobao.run_search_keyword(platform_urls["taobao"])
         except Exception as exc:
-            print(f"❌ Taobao error: {exc}")
+            ui.fail(f"Taobao ผิดพลาด: {exc}")
 
         if df_taobao is not None and not df_taobao.empty:
-            print(f"\n✅ {len(df_taobao):,} product(s) collected from Taobao.")
+            ui.ok(f"เก็บได้ {len(df_taobao):,} สินค้าจาก Taobao")
         else:
-            print("\n⚠️  No Taobao products were collected.")
+            ui.warn("ไม่ได้สินค้าจาก Taobao เลย")
 
     # ── Superdrug ─────────────────────────────────────────────────────────────
     if "superdrug" in active:
@@ -1141,17 +1282,17 @@ async def run_auto_pipeline(memory_path: Path = MEMORY_FILE) -> None:
         try:
             df_shop_sd = await superdrug.run_brand_products(targets)
         except Exception as exc:
-            print(f"❌ Superdrug action 2 error: {exc}")
+            ui.fail(f"Superdrug action 2 ผิดพลาด: {exc}")
 
         if df_shop_sd is not None and not df_shop_sd.empty:
-            print(f"\n✅ {len(df_shop_sd):,} product(s) collected from Superdrug.")
+            ui.ok(f"เก็บได้ {len(df_shop_sd):,} สินค้าจาก Superdrug")
             print_header("🟪 Superdrug — Action 3: Product Details")
             try:
                 df_detail_sd = await superdrug.run_product_detail(df_product=df_shop_sd)
             except Exception as exc:
-                print(f"❌ Superdrug action 3 error: {exc}")
+                ui.fail(f"Superdrug action 3 ผิดพลาด: {exc}")
         else:
-            print("\n⚠️  No Superdrug products were collected.")
+            ui.warn("ไม่ได้สินค้าจาก Superdrug เลย")
 
         _save_combined_excel(
             platform="superdrug",
@@ -1173,17 +1314,17 @@ async def run_auto_pipeline(memory_path: Path = MEMORY_FILE) -> None:
         try:
             df_list_ts = await tesco.run_search_keyword(entries)
         except Exception as exc:
-            print(f"❌ Tesco action 1 error: {exc}")
+            ui.fail(f"Tesco action 1 ผิดพลาด: {exc}")
 
         if df_list_ts is not None and not df_list_ts.empty:
-            print(f"\n✅ {len(df_list_ts):,} product(s) collected from Tesco.")
+            ui.ok(f"เก็บได้ {len(df_list_ts):,} สินค้าจาก Tesco")
             print_header("🔵 Tesco — Action 3: Product Details")
             try:
                 df_detail_ts = await tesco.run_product_detail(df_product=df_list_ts)
             except Exception as exc:
-                print(f"❌ Tesco action 3 error: {exc}")
+                ui.fail(f"Tesco action 3 ผิดพลาด: {exc}")
         else:
-            print("\n⚠️  No Tesco products were collected.")
+            ui.warn("ไม่ได้สินค้าจาก Tesco เลย")
 
         _save_combined_excel(
             platform="tesco",
@@ -1205,17 +1346,17 @@ async def run_auto_pipeline(memory_path: Path = MEMORY_FILE) -> None:
         try:
             df_list_az = await amazon_uk.run_search_keyword(entries)
         except Exception as exc:
-            print(f"❌ Amazon UK action 1 error: {exc}")
+            ui.fail(f"Amazon UK action 1 ผิดพลาด: {exc}")
 
         if df_list_az is not None and not df_list_az.empty:
-            print(f"\n✅ {len(df_list_az):,} product(s) collected from Amazon UK.")
+            ui.ok(f"เก็บได้ {len(df_list_az):,} สินค้าจาก Amazon UK")
             print_header("🟨 Amazon UK — Action 3: Product Details")
             try:
                 df_detail_az = await amazon_uk.run_product_detail(df_product=df_list_az)
             except Exception as exc:
-                print(f"❌ Amazon UK action 3 error: {exc}")
+                ui.fail(f"Amazon UK action 3 ผิดพลาด: {exc}")
         else:
-            print("\n⚠️  No Amazon UK products were collected.")
+            ui.warn("ไม่ได้สินค้าจาก Amazon UK เลย")
 
         _save_combined_excel(
             platform="amazon_uk",
@@ -1237,19 +1378,19 @@ async def run_auto_pipeline(memory_path: Path = MEMORY_FILE) -> None:
         try:
             df_list_mb = await multybeauty.run_brand_products(entries)
         except Exception as exc:
-            print(f"❌ MULTY Beauty action 2 error: {exc}")
+            ui.fail(f"MULTY Beauty action 2 ผิดพลาด: {exc}")
 
         if df_list_mb is not None and not df_list_mb.empty:
-            print(f"\n✅ {len(df_list_mb):,} product(s) collected from MULTY Beauty.")
+            ui.ok(f"เก็บได้ {len(df_list_mb):,} สินค้าจาก MULTY Beauty")
             df_for_detail = _ask_multybeauty_detail_count(df_list_mb)
             if not df_for_detail.empty:
                 print_header("🧡 MULTY Beauty — Action 3: Product Details")
                 try:
                     df_detail_mb = await multybeauty.run_product_detail(df_product=df_for_detail)
                 except Exception as exc:
-                    print(f"❌ MULTY Beauty action 3 error: {exc}")
+                    ui.fail(f"MULTY Beauty action 3 ผิดพลาด: {exc}")
         else:
-            print("\n⚠️  No MULTY Beauty products were collected.")
+            ui.warn("ไม่ได้สินค้าจาก MULTY Beauty เลย")
 
         _save_combined_excel(
             platform="multybeauty",
@@ -1279,93 +1420,275 @@ async def run_auto_pipeline(memory_path: Path = MEMORY_FILE) -> None:
 # Each entry: (menu number, platform key used by STEPS, label shown, short note).
 
 PLATFORM_MENU: List[Tuple[str, List[Tuple[int, str, str, str]]]] = [
-    ("THAILAND  (TH)", [
-        (1,  "shopee",        "Shopee 🟧",        ""),
-        (2,  "lazada",        "Lazada 🟦",        ""),
-        (3,  "watsons",       "Watsons 🟩",       ""),
-        (4,  "konvy",         "Konvy 🩷",         ""),
-        (11, "multybeauty",   "MULTY Beauty 🧡",  "multybeauty.com"),
-        (12, "lemon8",        "Lemon8 🍋",        "lemon8-app.com — beauty posts, not a shop"),
+    ("ประเทศไทย  TH", [
+        (1,  "shopee",        "Shopee",        "ต้องล็อกอิน"),
+        (2,  "lazada",        "Lazada",        "ต้องล็อกอิน"),
+        (3,  "watsons",       "Watsons",       ""),
+        (4,  "konvy",         "Konvy",         ""),
+        (11, "multybeauty",   "MULTY Beauty",  ""),
+        (12, "lemon8",        "Lemon8",        "โพสต์รีวิว ไม่ใช่ร้านค้า"),
     ]),
-    ("GREATER CHINA  (CN / TW)", [
-        (5,  "pinduoduo",     "Pinduoduo 🟥",     "CN"),
-        (6,  "taobao",        "Taobao 🟠",        "CN"),
-        (13, "pchome",        "PChome 24h 🟧",    "TW, 24h.pchome.com.tw — no login, keyword search"),
+    ("จีน / ไต้หวัน  CN · TW", [
+        (5,  "pinduoduo",     "Pinduoduo",     "ต้องล็อกอิน"),
+        (6,  "taobao",        "Taobao",        "ต้องล็อกอิน"),
+        (13, "pchome",        "PChome 24h",    "ไต้หวัน · ไม่ต้องล็อกอิน · ค้นด้วยคำค้นได้"),
     ]),
-    ("UNITED KINGDOM  (UK)", [
-        (7,  "superdrug",     "Superdrug 🟪",     ""),
-        (8,  "tesco",         "Tesco 🔵",         ""),
-        (9,  "amazon_uk",     "Amazon UK 🟨",     "run action 0 once first"),
+    ("สหราชอาณาจักร  UK", [
+        (7,  "superdrug",     "Superdrug",     ""),
+        (8,  "tesco",         "Tesco",         ""),
+        (9,  "amazon_uk",     "Amazon UK",     "ตั้งรหัสไปรษณีย์ UK ครั้งแรก (ข้อ 0)"),
     ]),
-    ("MIDDLE EAST & TURKEY  (AE / TR)", [
-        (14, "namshi",        "Namshi 🟫",        "UAE, namshi.com — categories / brands, no search"),
-        (15, "trendyol",      "Trendyol 🟠",      "TR, trendyol.com — categories / brand pages, no search"),
-        (16, "noon",          "Noon 🟡",          "UAE, noon.com — categories / brands, no search"),
+    ("ตะวันออกกลาง / ตุรกี  AE · TR", [
+        (14, "namshi",        "Namshi",        "UAE · เลือกหมวด/แบรนด์ · ไม่มีค้นด้วยคำ"),
+        (15, "trendyol",      "Trendyol",      "ตุรกี · เลือกหมวด/แบรนด์ · ไม่มีค้นด้วยคำ"),
+        (16, "noon",          "Noon",          "UAE · เลือกหมวด/แบรนด์ · ไม่มีค้นด้วยคำ"),
     ]),
-    ("SOCIAL / TRENDS  (country is chosen inside, default TH)", [
-        (10, "tiktok_topads", "TikTok Top Ads / Hashtags / Videos 🎵", "run action 0 once first"),
+    ("โซเชียล / เทรนด์", [
+        (10, "tiktok_topads", "TikTok Creative Center", "โฆษณา · แฮชแท็ก · วิดีโอยอดนิยม · ต้องล็อกอิน"),
     ]),
 ]
 
+_PLATFORM_LABEL: Dict[str, str] = {key: label for _, items in PLATFORM_MENU for _n, key, label, _x in items}
 
-def _ask_platform() -> Optional[str]:
-    """Print the zone-grouped platform menu and return the chosen platform key
-    (None for an invalid choice)."""
+
+def _label_of(platform: str) -> str:
+    return _PLATFORM_LABEL.get(platform, platform.title())
+
+
+def _match_platform(raw: str, by_number: Dict[str, str]) -> Tuple[Optional[str], List[str]]:
+    """A menu number, a platform key / name, or a unique start of one → (platform, [])
+    or (None, the several candidates it could mean)."""
+    q = re.sub(r"[\s_\-]+", "", raw.lower())
+    if q.isdigit():
+        return by_number.get(str(int(q))), []
+    names = {key: (key.replace("_", ""), re.sub(r"[\s_\-]+", "", label.lower()))
+             for key, label in _PLATFORM_LABEL.items()}
+    exact = [k for k, ns in names.items() if q in ns]
+    if len(exact) == 1:
+        return exact[0], []
+    starts = [k for k, ns in names.items() if q and any(n.startswith(q) for n in ns)]
+    return (starts[0], []) if len(starts) == 1 else (None, starts)
+
+
+def _ask_platform() -> str:
+    """Print the zone-grouped platform menu and return the chosen platform key.
+    b / q raise ui.Back / ui.Quit; a wrong answer asks again."""
     by_number = {str(num): key for _, items in PLATFORM_MENU for num, key, _, _ in items}
     numbers = sorted(int(n) for n in by_number)
+    name_w = max(ui.width(label) for _, items in PLATFORM_MENU for _n, _k, label, _x in items) + 1
 
-    print("\nSelect Platform:")
-    for zone, items in PLATFORM_MENU:
-        print(f"\n  ── {zone} ──")
+    ui.title("Scraper Agent", "เลือกเว็บ", step="ขั้น 1/3")
+    for i, (zone, items) in enumerate(PLATFORM_MENU):
+        if i:
+            print()
+        zone_name, _, zone_code = zone.partition("  ")
+        ui.section(zone_name, zone_code.strip())
         for num, _key, label, note in sorted(items):
-            print(f"   {num:>2}. {label}" + (f"  ({note})" if note else ""))
+            ui.menu_item(num, label, note, key_w=3, name_w=name_w)
+    ui.footer(f"พิมพ์เลข ({numbers[0]}–{numbers[-1]}) หรือชื่อเว็บ เช่น shopee · b = ย้อนกลับ · q = ออก")
 
-    choice = safe_input(f"\nEnter choice ({numbers[0]}-{numbers[-1]}): ").strip()
-    return by_number.get(choice)
+    while True:
+        raw = ui.read(ui.prompt(), "q").strip()
+        low = raw.lower()
+        if low in ("b", "back"):
+            raise ui.Back
+        if low in ("q", "quit", "exit"):
+            raise ui.Quit
+        if not raw:
+            ui.fail("ยังไม่ได้เลือก — พิมพ์เลข หรือชื่อเว็บ")
+            continue
+        platform, candidates = _match_platform(raw, by_number)
+        if platform:
+            return platform
+        if candidates:
+            ui.warn("ตรงกับหลายเว็บ: " + ", ".join(_label_of(k) for k in candidates) + " — พิมพ์ให้ชัดขึ้น")
+        else:
+            ui.fail(f'ไม่พบ "{raw}" — พิมพ์เลข {numbers[0]}–{numbers[-1]} หรือชื่อเว็บ เช่น shopee')
 
 
-# ════════════════════════════════════════════════════════════════════════════════
-# Manual pipeline  (original interactive flow, preserved intact)
-# ════════════════════════════════════════════════════════════════════════════════
+def _ask_actions(platform: str) -> List[int]:
+    """The task menu for one platform (only its own tasks, one line each) → actions to run, in order.
+    b raises ui.Back (to the platform menu), q raises ui.Quit."""
+    label = _label_of(platform)
+    available = {k: v for k, v in STEPS.items() if platform in v["platforms"]}
+    names = {a: cli_text.action_name(a, platform, STEPS[a]["name"]) for a in available}
+    name_w = max(ui.width(n) for n in names.values()) + 1
 
-async def run_manual_pipeline() -> None:
-    print_header("🤖 E-Commerce Scraper Agent  (Manual Mode)")
+    recipe = cli_text.recipe(platform)
+    if recipe and not all(a in available for a in recipe[1]):
+        recipe = None
 
-    # ── 1. Select Platform ────────────────────────────────────────────────────
-    platform = _ask_platform()
+    ui.title("Scraper Agent", label, "เลือกงาน", step="ขั้น 2/3")
+    shown: set = set()
+    first = True
+    for heading_text, members in cli_text.GROUPS:
+        group = [a for a in members if a in available]
+        if not group:
+            continue
+        if not first:
+            print()
+        first = False
+        ui.section(heading_text, cli_text.DETAIL_GROUP_HINT if members == (3, 4, 5) else "")
+        for a in group:
+            ui.menu_item(a, names[a], cli_text.action_desc(a, platform), key_w=3, name_w=name_w)
+            shown.add(a)
+    leftovers = [a for a in available if a not in shown]      # an action nobody grouped yet
+    if leftovers:
+        print()
+        ui.section("อื่น ๆ")
+        for a in leftovers:
+            ui.menu_item(a, names[a], cli_text.action_desc(a, platform), key_w=3, name_w=name_w)
+    if recipe:
+        print()
+        ui.section("ชุดสำเร็จรูป")
+        ui.menu_item(cli_text.RECIPE_KEY, recipe[0], recipe[2], key_w=3, name_w=name_w)
 
-    if not platform:
-        print("❌ Invalid platform choice. Exiting.")
-        return
+    example = ",".join(str(a) for a in (recipe[1] if recipe else [a for a in available if a][:2]))
+    ui.footer(f"เลือกได้หลายข้อ คั่นด้วยคอมมา เช่น {example} (ทำเรียงตามลำดับ) · b = ย้อนกลับ · q = ออก")
 
-    # ── 2. Select Action(s) ───────────────────────────────────────────────────
-    print_header("📋 Available Actions")
-    available_steps = {k: v for k, v in STEPS.items() if platform in v["platforms"]}
+    while True:
+        raw = ui.read(ui.prompt(), "q").strip().lower()
+        if raw in ("b", "back"):
+            raise ui.Back
+        if raw in ("q", "quit", "exit"):
+            raise ui.Quit
+        selected: List[int] = []
+        for token in re.split(r"[,\s]+", raw):
+            if not token:
+                continue
+            if recipe and token == cli_text.RECIPE_KEY.lower():
+                picks = list(recipe[1])
+            elif token.isdigit() and int(token) in available:
+                picks = [int(token)]
+            else:
+                ui.warn(f'ข้าม "{token}" — ไม่มีข้อนี้ในเมนูของ {label}')
+                continue
+            selected += [a for a in picks if a not in selected]
+        if selected:
+            break
+        ui.fail(f"ยังไม่ได้เลือกข้อที่ใช้ได้ — พิมพ์เลขข้อ เช่น {example}")
+    print()
+    ui.ok("จะทำ: " + " → ".join(f"ข้อ {a} {names[a]}" for a in selected))
+    return selected
 
-    for key, step in available_steps.items():
-        print(f"[{key}] {step['emoji']} {step['name']}")
-        print(f"    └ {step['desc']}")
 
-    action_str = safe_input("\nEnter action number(s) separated by commas (e.g., 2,3): ").strip()
-    selected_actions: List[int] = []
-    for part in action_str.split(","):
-        part = part.strip()
-        if not part:
+def _new_output_files(since: float, limit: int = 6) -> List[Path]:
+    """Spreadsheets written since `since` (scrapers save under data/<site>/collected_data and
+    data/combined_output) — newest first."""
+    found: List[Path] = []
+    data = Path("data")
+    for pattern in ("*/collected_data/*.xlsx", "*/collected_data/*.csv",
+                    "*/collected_data/*/*.xlsx", "combined_output/*.xlsx"):
+        for path in data.glob(pattern):
+            try:
+                if path.stat().st_mtime >= since - 1 and "checkpoint" not in path.name.lower():
+                    found.append(path)
+            except OSError:
+                continue
+    found = sorted(set(found), key=lambda p: p.stat().st_mtime, reverse=True)
+    return found
+
+
+def _new_checkpoint_files(since: float, limit: int = 5) -> List[Path]:
+    """Checkpoint files the scrapers wrote since `since` (data/<site>/collected_data/temp) —
+    what an interrupted run leaves behind.  Newest first."""
+    found: List[Tuple[float, Path]] = []
+    for path in Path("data").glob("*/collected_data/temp/*"):
+        if path.suffix.lower() not in (".csv", ".xlsx", ".json") or ".partial" in path.name:
             continue
         try:
-            action = int(part)
-            if action not in available_steps:
-                print(f"⚠️  Skipping invalid / unsupported action: {part}")
-                continue
-            if action not in selected_actions:
-                selected_actions.append(action)
-        except ValueError:
-            print(f"⚠️  Skipping non-numeric input: '{part}'")
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if mtime >= since - 1:
+            found.append((mtime, path))
+    return [p for _, p in sorted(found, key=lambda x: x[0], reverse=True)[:limit]]
 
-    if not selected_actions:
-        print("❌ No valid actions selected. Exiting.")
-        return
 
+def _print_run_summary(platform: str, selected_actions: List[int], clock: "ui.Stopwatch",
+                       interrupted: bool = False) -> None:
+    """The summary screen: what was collected, how long it took, where the files are."""
+    results = list(_RUN["results"])
+    total = sum(n for _, n in results if n)
+    files = _new_output_files(clock.t0)
+    _RUN["files"] = files
+    tasks = " › ".join(cli_text.action_name(a, platform, STEPS[a]["name"]) for a in selected_actions)
+
+    print()
+    if interrupted:
+        ui.warn(f"หยุดกลางคัน · {_label_of(platform)} › {tasks}")
+    elif not results and selected_actions != [0]:
+        ui.warn(f"ยังไม่ได้เก็บข้อมูล (ข้ามหรือยกเลิกทุกงาน) · {_label_of(platform)} › {tasks}")
+    elif results and total == 0:
+        ui.warn(f"จบแล้ว แต่ยังไม่ได้ข้อมูลเลย · {_label_of(platform)} › {tasks}")
+    else:
+        ui.ok(f"เสร็จแล้ว · {_label_of(platform)} › {tasks}")
+    ui.rule()
+    print()
+    rows: List[Tuple[str, str]] = []
+    if results:
+        by_task = " · ".join(f"{label} {n:,}" for label, n in results if n is not None)
+        rows.append(("เก็บได้", f"{total:,} แถว" + (f"  ({by_task})" if len(results) > 1 else "")))
+    rows.append(("ใช้เวลา", ui.fmt_duration(clock.elapsed)))
+    if files:
+        shown = [os.path.relpath(p) for p in files[:6]]
+        if len(files) > 6:
+            shown.append(f"… และอีก {len(files) - 6} ไฟล์")
+        rows.append(("ไฟล์", "\n".join(shown)))
+    if interrupted:
+        saved = [os.path.relpath(p) for p in _new_checkpoint_files(clock.t0)]
+        rows.append(("จุดบันทึก", "\n".join(saved) if saved else "ยังไม่มี (ยังไม่ถึงรอบบันทึก)"))
+    ui.kv(rows)
+    if interrupted:
+        print()
+        ui.note("ข้อมูลที่เก็บหลังจุดบันทึกล่าสุดอาจหายไป · อยากทำต่อ ให้เลือกข้อเดิมอีกครั้ง —",
+                "ถ้าเว็บนั้นรองรับ ระบบจะถามเองว่าจะทำต่อจากที่ค้างไว้ไหม")
+        if _PENDING_READS:
+            ui.warn("ยังมีคำถามของงานที่หยุดไป รออ่านคำตอบอยู่เบื้องหลัง — กด Enter หนึ่งครั้งก่อน "
+                    "แล้วค่อยเลือกเมนูถัดไป")
+
+    can_detail = (3 in STEPS and platform in STEPS[3]["platforms"] and 3 not in selected_actions
+                  and platform not in ("watsons", "konvy") and set(selected_actions) & {1, 2, 6} and total)
+    if can_detail:
+        print()
+        ui.note("ต่อไป: ข้อ 3 (รายละเอียดสินค้า) ใช้ไฟล์ข้างบนเป็นข้อมูลนำเข้าได้ — เลือกข้อ 3 แล้วเลือก \"เลือกไฟล์\"")
+
+
+async def run_manual_pipeline() -> None:
+    """Pick a platform and tasks, then run them.  b at the platform menu raises ui.Back
+    (back to the home screen); q raises ui.Quit."""
+    while True:
+        platform = _ask_platform()
+        try:
+            selected_actions = _ask_actions(platform)
+            break
+        except ui.Back:
+            continue
+
+    _RUN.update(gate=True, platform=platform, action=-1, results=[], files=[])
+    ui.clear_answers()
+    clock = ui.Stopwatch()
+    interrupted = False
+    ui.interrupt_cancels = True
+    try:
+        await _execute_actions(platform, selected_actions)
+    except ui.Interrupted:
+        interrupted = True
+    except ui.Cancelled:
+        print()
+        ui.warn("ยกเลิกงานนี้แล้ว — งานก่อนหน้าที่เสร็จแล้วยังอยู่ครบ")
+    finally:
+        _RUN["gate"] = False
+        ui.interrupt_cancels = False
+    _print_run_summary(platform, selected_actions, clock, interrupted)
+
+
+# ════════════════════════════════════════════════════════════════════════════════
+# Manual pipeline — the actions
+# ════════════════════════════════════════════════════════════════════════════════
+
+async def _execute_actions(platform: str, selected_actions: List[int]) -> None:
+    """Run the chosen actions one after another; each asks its own questions as it starts."""
     # ── 3. Execute Actions Sequentially ──────────────────────────────────────
     collected_df: Optional[pd.DataFrame] = None
     df_shop:      Optional[pd.DataFrame] = None
@@ -1374,7 +1697,11 @@ async def run_manual_pipeline() -> None:
     context_label: str = ""
 
     for action in selected_actions:
-        print_header(f"🚀 Running: [{action}] {STEPS[action]['name']} on {platform.title()}")
+        _RUN["action"] = action
+        ui.clear_answers()
+        ui.title("Scraper Agent", _label_of(platform),
+                 f"ข้อ {action} {cli_text.action_name(action, platform, STEPS[action]['name'])}",
+                 step="ขั้น 3/3", blank=False)
 
         # ── Action 0 : Session ────────────────────────────────────────────────
         if action == 0:
@@ -1393,28 +1720,26 @@ async def run_manual_pipeline() -> None:
 
         # ── Action 1 : Brand / keyword scan (Lemon8) ──────────────────────────
         elif action == 1 and platform == "lemon8":
-            print("\nLemon8 brand / keyword scan: for each name it tries the hashtag (#name, lower case,")
-            print("no spaces) and opens the site's keyword page. Type names comma separated — use |")
-            print("for one brand's other names, e.g.  mistine|มิสทีน , srichand|ศรีจันทร์ , กันแดด")
-            print("— or give a file (.xlsx/.csv): brand_master.xlsx uses keyword_en / keyword_th / aliases.")
             default_file = Path("brand_master.xlsx")
-            hint = f" [Enter = {default_file}]" if default_file.exists() else ""
-            raw = safe_input(f"Names or file path{hint}: ").strip().strip('"').strip("'")
+            raw = ui.ask_text(
+                "ชื่อแบรนด์ / คำค้น หรือไฟล์",
+                "แต่ละชื่อจะลองเป็นแฮชแท็ก (#ชื่อ ตัวพิมพ์เล็ก ไม่มีเว้นวรรค) และเปิดหน้าคำค้นของเว็บ\n"
+                "พิมพ์หลายชื่อคั่นด้วยคอมมา · ใช้ | คั่นชื่ออื่นของแบรนด์เดียวกัน เช่น  mistine|มิสทีน , srichand|ศรีจันทร์ , กันแดด\n"
+                "หรือใส่ไฟล์ .xlsx / .csv — brand_master.xlsx ใช้คอลัมน์ keyword_en / keyword_th / aliases",
+                default=str(default_file) if default_file.exists() else "", strip_quotes=True)
             brands_file, keywords = None, []
-            if not raw and default_file.exists():
-                brands_file = str(default_file)
-            elif raw.lower().endswith((".xlsx", ".xls", ".csv")):
+            if raw.lower().endswith((".xlsx", ".xls", ".csv")):
                 if not Path(raw).exists():
-                    print(f"❌ File not found: {raw}. Skipping.")
+                    ui.fail(f"ไม่พบไฟล์: {raw} — ข้ามงานนี้")
                     continue
                 brands_file = raw
             else:
                 keywords = [k.strip() for k in raw.split(",") if k.strip()]
             if not brands_file and not keywords:
-                print("❌ No names given. Skipping.")
+                ui.fail("ยังไม่ได้ใส่ชื่อ — ข้ามงานนี้")
                 continue
-            days = _ask_int("Hashtag posts from the last how many days", lemon8.DEFAULT_SCAN_DAYS, 1, 3650)
-            max_brands = (_ask_int("Brands in this run (0 = all remaining)", 0, 0, 100000) or None
+            days = _ask_int("ดูโพสต์ของแฮชแท็กย้อนหลังกี่วัน", lemon8.DEFAULT_SCAN_DAYS, 1, 3650)
+            max_brands = (_ask_int("จำนวนแบรนด์ในรอบนี้", 0, 0, 100000, "0 = ทั้งหมดที่เหลือ", zero="ทั้งหมดที่เหลือ") or None
                           if brands_file else None)
             resume = _ask_lemon8_resume("scan")
             collected_df = await lemon8.run_keyword_scan(
@@ -1427,27 +1752,25 @@ async def run_manual_pipeline() -> None:
 
         # ── Action 1 : Search by Keyword ──────────────────────────────────────
         elif action == 1:
-            if platform == "tesco":
-                print("\nTesco: type keywords, or paste search / category URLs, e.g.")
-                print("  cerave , https://www.tesco.com/shop/en-GB/browse/health-and-beauty/face-skincare/all")
-            elif platform == "amazon_uk":
-                print("\nAmazon UK: type keywords, or paste amazon.co.uk search URLs (filters are kept).")
-            elif platform == "multybeauty":
-                print("\nMULTY Beauty: keywords match product titles, which are mostly English")
-                print("  (e.g. sunscreen , cushion , serum). For a whole brand use action 2 instead.")
-            elif platform == "pchome":
-                print("\nPChome 24h: keywords work best in Chinese, e.g.  精華液 , 防曬 , 面膜 , 理膚寶水")
-                print("  (robots.txt is read first; the site shows no sold count, only price / rating / review count).")
             konvy_all_brands = False
             if platform == "konvy":
-                print("\nKonvy:  [1] specific brands / keywords")
-                print("        [2] ALL brands on Konvy's brand index (resumable)")
-                konvy_all_brands = safe_input("Choose (1/2) [default: 1]: ", default="1").strip() == "2"
+                konvy_all_brands = ui.ask_choice(
+                    "เก็บแบรนด์ไหนของ Konvy?",
+                    [("1", "เฉพาะแบรนด์ / คำค้นที่ระบุ", ""),
+                     ("2", "ทุกแบรนด์ในดัชนีของ Konvy", "ราว 1,200 แบรนด์ · ทำต่อได้")],
+                    default="1") == "2"
 
-            keywords = (
-                [] if konvy_all_brands
-                else [k.strip() for k in safe_input("Enter keywords (comma separated): ").split(",") if k.strip()]
-            )
+            keyword_hint = {
+                "tesco": "คั่นด้วยคอมมา · พิมพ์คำค้น หรือวางลิงก์ค้นหา/หมวดของ Tesco เช่น\n"
+                         "cerave , https://www.tesco.com/shop/en-GB/browse/health-and-beauty/face-skincare/all",
+                "amazon_uk": "คั่นด้วยคอมมา · พิมพ์คำค้น หรือวางลิงก์ค้นหาของ amazon.co.uk (ตัวกรองในลิงก์จะคงไว้)",
+                "multybeauty": "คั่นด้วยคอมมา · คำค้นตรงกับชื่อสินค้า ซึ่งส่วนมากเป็นภาษาอังกฤษ เช่น sunscreen , cushion , serum\n"
+                               "ถ้าต้องการทั้งแบรนด์ ให้ใช้ข้อ 2",
+                "pchome": "คั่นด้วยคอมมา · คำค้นภาษาจีนได้ผลดีที่สุด เช่น  精華液 , 防曬 , 面膜 , 理膚寶水\n"
+                          "อ่าน robots.txt ก่อนเริ่ม · เว็บไม่แสดงยอดขาย มีแค่ราคา เรตติ้ง และจำนวนรีวิว",
+                "konvy": "คั่นด้วยคอมมา · ชื่อแบรนด์หรือชื่อสินค้า",
+            }.get(platform, "")
+            keywords = [] if konvy_all_brands else get_list_input("คำค้น", keyword_hint)
             if not context_label:
                 context_label = "all_brands" if konvy_all_brands else _label_from_keywords(keywords)
 
@@ -1477,24 +1800,21 @@ async def run_manual_pipeline() -> None:
                 collected_df = df_search
             elif platform == "taobao":
                 default_pages = taobao.DEFAULT_MAX_PAGES_PER_KEYWORD
-                pages_str = safe_input(
-                    f"Max pages per keyword (48 items each) [default: {default_pages}, "
-                    "0 = all, up to 100 — large runs get rate-limited]: "
-                ).strip()
-                max_pages = (int(pages_str) or None) if pages_str.isdigit() else default_pages
-                sort_by_sales = safe_input(
-                    "Sort by sales volume? (y/n) [default: n]: ", default="n"
-                ).strip().lower() in ("y", "yes")
+                max_pages = _ask_int(
+                    "จำนวนหน้าต่อคำค้น", default_pages, 0, taobao.MAX_PAGES_HARD,
+                    f"1 หน้า = 48 สินค้า · 0 = ทุกหน้า (สูงสุด {taobao.MAX_PAGES_HARD} — เยอะมักถูกจำกัดความเร็ว)",
+                    zero="ทุกหน้า") or None
+                sort_by_sales = ui.ask_yes_no(
+                    "เรียงตามยอดขายไหม?", default=False,
+                    hint="y = เรียงจากขายดีไปน้อย · n = ตามที่เว็บแสดง",
+                    yes="เรียงตามยอดขาย", no="ตามที่เว็บแสดง")
 
                 resume = False
                 saved = taobao.search_checkpoint_summary()
                 if saved:
-                    print(f"\n💾 Checkpoint from {saved['last_collected']}: {saved['rows']:,} rows for "
-                          f"{', '.join(saved['keywords'])}")
-                    answer = safe_input(
-                        "Continue from it and skip those keywords? (y/n) [default: y]: ", default="y"
-                    ).strip().lower()
-                    resume = answer in ("", "y", "yes")
+                    resume = _ask_continue(
+                        f"เมื่อ {saved['last_collected']} · {saved['rows']:,} แถว · คำค้น {', '.join(saved['keywords'])}",
+                        "คำค้น")
 
                 df_search = await taobao.run_search_keyword(
                     keywords, max_pages_per_keyword=max_pages,
@@ -1504,10 +1824,8 @@ async def run_manual_pipeline() -> None:
                 df_shop = df_search   # so the combined file can join search + detail
             elif platform == "tesco":
                 default_pages = tesco.DEFAULT_MAX_PAGES_PER_KEYWORD
-                pages_str = safe_input(
-                    f"Max pages per keyword/URL (48 items each) [default: {default_pages}, 0 = all]: "
-                ).strip()
-                max_pages = (int(pages_str) or None) if pages_str.isdigit() else default_pages
+                max_pages = _ask_int("จำนวนหน้าต่อคำค้น / ลิงก์", default_pages, 0, tesco.MAX_PAGES_HARD,
+                                     "1 หน้า = 48 สินค้า · 0 = ทุกหน้า", zero="ทุกหน้า") or None
                 resume = _ask_resume(tesco, "Tesco", "listing")
                 df_search = await tesco.run_search_keyword(
                     keywords, max_pages_per_keyword=max_pages, resume=resume,
@@ -1516,11 +1834,9 @@ async def run_manual_pipeline() -> None:
                 df_shop = df_search   # so the combined file can join listing + detail
             elif platform == "amazon_uk":
                 default_pages = amazon_uk.DEFAULT_MAX_PAGES_PER_KEYWORD
-                pages_str = safe_input(
-                    f"Max pages per keyword [default: {default_pages}, 0 = all (up to "
-                    f"{amazon_uk.MAX_PAGES_HARD}) — keep it low]: "
-                ).strip()
-                max_pages = (int(pages_str) or None) if pages_str.isdigit() else default_pages
+                max_pages = _ask_int("จำนวนหน้าต่อคำค้น", default_pages, 0, amazon_uk.MAX_PAGES_HARD,
+                                     f"0 = ทุกหน้า (สูงสุด {amazon_uk.MAX_PAGES_HARD}) — ตั้งไว้น้อย ๆ จะปลอดภัยกว่า",
+                                     zero="ทุกหน้า") or None
                 resume = _ask_resume(amazon_uk, "Amazon UK", "listing")
                 df_search = await amazon_uk.run_search_keyword(
                     keywords, max_pages_per_keyword=max_pages, resume=resume,
@@ -1547,20 +1863,19 @@ async def run_manual_pipeline() -> None:
             )
 
             if product_urls and platform == "konvy" and "sale_price" not in df_search.columns:
-                print(f"\n✅ {len(product_urls)} product(s) found — listing only (no price/product_id yet); "
-                      "run action 3 with this file for details.")
+                ui.ok(f"พบ {len(product_urls):,} สินค้า — ได้แค่รายการ (ยังไม่มีราคา/product_id) · "
+                      "ใช้ข้อ 3 กับไฟล์นี้เพื่อเติมรายละเอียด")
             elif product_urls and platform in ("watsons", "konvy"):
-                print(f"\n✅ {len(product_urls)} product(s) found — full detail already included (brand/price/…).")
+                ui.ok(f"พบ {len(product_urls):,} สินค้า — ได้รายละเอียดครบแล้ว (แบรนด์ / ราคา / …)")
             elif product_urls and platform == "taobao":
-                print(f"\n✅ {len(product_urls)} product(s) found — "
-                      + ("details for the best sellers follow in action 3." if 3 in selected_actions
-                         else "for product details run action 3 with this search file."))
+                ui.ok(f"พบ {len(product_urls):,} สินค้า — "
+                      + ("ข้อ 3 จะดึงรายละเอียดของรุ่นขายดีต่อ" if 3 in selected_actions
+                         else "ถ้าต้องการรายละเอียด ใช้ข้อ 3 กับไฟล์ค้นหานี้"))
             elif product_urls and platform in ("tesco", "amazon_uk", "multybeauty", "pchome") and 3 in selected_actions:
-                print(f"\n✅ {len(product_urls)} product(s) found — details follow in action 3.")
+                ui.ok(f"พบ {len(product_urls):,} สินค้า — ข้อ 3 จะดึงรายละเอียดต่อ")
             elif product_urls:
-                print(f"\n✅ {len(product_urls)} product(s) found.")
-                want = safe_input("Also scrape detailed description? (y/n) [default: y]: ", default="y").strip().lower()
-                if want in ("y", "yes", ""):
+                ui.ok(f"พบ {len(product_urls):,} สินค้า")
+                if ui.ask_yes_no("ดึงรายละเอียดสินค้าต่อเลยไหม?", default=True, yes="ดึงต่อ", no="ไม่ดึง"):
                     if platform == "shopee":
                         df_detail = await shopee.run_product_detail(product_urls)
                     elif platform == "lazada":
@@ -1581,13 +1896,15 @@ async def run_manual_pipeline() -> None:
         # ── Action 2 : Shop / Brand Products ──────────────────────────────────
         elif action == 2:
             if platform == "watsons":
-                print("\nWatsons:  [1] specific brands (name | URL)")
-                print("          [2] ALL brands on Watsons' brand list (~755, resumable)")
-                scope = safe_input("Choose (1/2) [default: 1]: ", default="1").strip()
+                scope = ui.ask_choice(
+                    "เก็บแบรนด์ไหนของ Watsons?",
+                    [("1", "เฉพาะแบรนด์ที่ระบุ", "พิมพ์ชื่อแบรนด์ | ลิงก์"),
+                     ("2", "ทุกแบรนด์ในรายชื่อของ Watsons", "ราว 755 แบรนด์ · ทำต่อได้")],
+                    default="1")
                 if scope == "2":
                     collected_df = await _run_watsons_all_brands()
                     if collected_df is None or collected_df.empty:
-                        print("❌ No Watsons products collected. Skipping.")
+                        ui.fail("ไม่ได้สินค้าจาก Watsons เลย — ข้ามงานนี้")
                         continue
                     if not context_label:
                         context_label = "all_brands"
@@ -1595,33 +1912,28 @@ async def run_manual_pipeline() -> None:
                 else:
                     brand_map = get_brand_map_input()
                     if not brand_map:
-                        print("❌ No brand entries provided. Skipping.")
+                        ui.fail("ยังไม่ได้ใส่แบรนด์ — ข้ามงานนี้")
                         continue
                     if not context_label:
                         context_label = _label_from_brand_map(brand_map)
                     collected_df = await watsons.run_brand_url(brand_map)
                     df_shop = collected_df
             elif platform == "pinduoduo":
-                shops = get_list_input("Enter mall_id(s) or full shop link(s), copied whole from the address bar:")
+                shops = get_list_input("ร้านค้า (mall_id หรือลิงก์ร้าน)",
+                                       "คั่นด้วยคอมมา · คัดลอกจากแถบที่อยู่ให้ครบทั้งลิงก์")
                 if not shops:
-                    print("❌ No shops provided. Skipping.")
+                    ui.fail("ยังไม่ได้ใส่ร้านค้า — ข้ามงานนี้")
                     continue
                 default_limit = pinduoduo.DEFAULT_MAX_PRODUCTS_PER_SHOP
-                limit_str = safe_input(
-                    f"Max products per shop [default: {default_limit}, "
-                    "0 = no limit — large runs get rate-limited]: "
-                ).strip()
-                limit = (int(limit_str) or None) if limit_str.isdigit() else default_limit
+                limit = _ask_int("จำนวนสินค้าสูงสุดต่อร้าน", default_limit, 0, 1000000,
+                                 "0 = ไม่จำกัด (เยอะมักถูกจำกัดความเร็ว)", zero="ไม่จำกัด") or None
 
                 resume = False
                 saved = pinduoduo.shop_checkpoint_summary()
                 if saved:
-                    print(f"\n💾 Checkpoint from {saved['last_collected']}: {saved['rows']:,} rows in "
-                          f"{len(saved['shops'])} shop(s): {', '.join(saved['shops'])}")
-                    answer = safe_input(
-                        "Continue from it and skip those shops? (y/n) [default: y]: ", default="y"
-                    ).strip().lower()
-                    resume = answer in ("", "y", "yes")
+                    resume = _ask_continue(
+                        f"เมื่อ {saved['last_collected']} · {saved['rows']:,} แถว ใน {len(saved['shops'])} ร้าน: "
+                        f"{', '.join(saved['shops'])}", "ร้าน")
 
                 collected_df = await pinduoduo.run_shop_products(
                     shops, max_products_per_shop=limit, resume=resume
@@ -1630,29 +1942,28 @@ async def run_manual_pipeline() -> None:
                 if not context_label and not collected_df.empty:
                     context_label = _label_from_keywords(collected_df["shop_key"].astype(str).unique().tolist())
             elif platform == "superdrug":
-                print("\nPaste Superdrug brand/category URL(s), or type brand name(s) as on the A–Z page.")
-                print("  e.g. https://www.superdrug.com/cerave/b/403790 , "
-                      "https://www.superdrug.com/skin/korean-japanese-beauty/c/k-beauty , L'Oreal Paris")
-                targets = get_list_input("Brand / category URL(s) or brand name(s):")
+                targets = get_list_input(
+                    "แบรนด์ / หมวดของ Superdrug",
+                    "วางลิงก์แบรนด์/หมวด หรือพิมพ์ชื่อแบรนด์ตามหน้า A–Z · คั่นด้วยคอมมา\n"
+                    "เช่น https://www.superdrug.com/cerave/b/403790 , "
+                    "https://www.superdrug.com/skin/korean-japanese-beauty/c/k-beauty , L'Oreal Paris")
                 if not targets:
-                    print("❌ No brands / categories provided. Skipping.")
+                    ui.fail("ยังไม่ได้ใส่แบรนด์ / หมวด — ข้ามงานนี้")
                     continue
-                limit_str = safe_input(
-                    "Max products per brand/category [default: 0 = all]: ", default="0"
-                ).strip()
-                limit = (int(limit_str) or None) if limit_str.isdigit() else None
+                limit = _ask_int("จำนวนสินค้าสูงสุดต่อแบรนด์ / หมวด", 0, 0, 1000000,
+                                 "0 = ทั้งหมด", zero="ทั้งหมด") or None
                 if not context_label:
                     context_label = _label_from_superdrug(targets)
                 collected_df = await superdrug.run_brand_products(targets, max_products_per_target=limit)
                 df_shop = collected_df
             elif platform == "multybeauty":
-                print("\nMULTY Beauty: type ALL for the whole store (~2,700 products, under a minute),")
-                print("or brand names / brand URLs, e.g.  Canmake , cosrx , "
-                      "https://www.multybeauty.com/brand/1761/Srichand")
-                print("(a name also matches the site's duplicate entries: cosrx → CosRx + CosRx_C)")
-                targets = get_list_input("ALL, or brand name(s) / URL(s):")
+                targets = get_list_input(
+                    "แบรนด์ของ MULTY Beauty",
+                    "ALL = ทั้งร้าน (~2,700 ชิ้น ไม่ถึงนาที) หรือชื่อแบรนด์ / ลิงก์แบรนด์ คั่นด้วยคอมมา\n"
+                    "เช่น Canmake , cosrx , https://www.multybeauty.com/brand/1761/Srichand\n"
+                    "(ชื่อเดียวตรงกับรายการซ้ำของเว็บด้วย: cosrx → CosRx + CosRx_C)")
                 if not targets:
-                    print("❌ No brands provided. Skipping.")
+                    ui.fail("ยังไม่ได้ใส่แบรนด์ — ข้ามงานนี้")
                     continue
                 if not context_label:
                     context_label = _label_from_multybeauty(targets)
@@ -1660,12 +1971,13 @@ async def run_manual_pipeline() -> None:
                 collected_df = await multybeauty.run_brand_products(targets, resume=resume)
                 df_shop = collected_df
             elif platform == "pchome":
-                print("\nPChome 24h: type brand name(s) — Chinese or English, e.g.  理膚寶水 , CeraVe , 薇姿")
-                print("The site has no brand filter, so each name is searched like a keyword; the column")
-                print("title_mentions_target is True where the product title / description carries it.")
-                targets = get_list_input("Brand name(s):")
+                targets = get_list_input(
+                    "แบรนด์ของ PChome 24h",
+                    "ชื่อแบรนด์ภาษาจีนหรืออังกฤษ คั่นด้วยคอมมา เช่น  理膚寶水 , CeraVe , 薇姿\n"
+                    "เว็บไม่มีตัวกรองแบรนด์ จึงค้นแต่ละชื่อเหมือนคำค้น · คอลัมน์ title_mentions_target "
+                    "เป็น True เมื่อชื่อ/คำอธิบายสินค้ามีชื่อนั้น")
                 if not targets:
-                    print("❌ No brands provided. Skipping.")
+                    ui.fail("ยังไม่ได้ใส่แบรนด์ — ข้ามงานนี้")
                     continue
                 limit, sort_key = _ask_pchome_options()
                 if not context_label:
@@ -1675,15 +1987,15 @@ async def run_manual_pipeline() -> None:
                     targets, max_products_per_target=limit, sort=sort_key, resume=resume)
                 df_shop = collected_df
             elif platform == "namshi":
-                print("\nNamshi: paste brand page URL(s) or type the path after /uae-en/, e.g.")
-                print("  skin1004 , men-beauty/clinique")
-                print("(copy it from the site's own brand filter / brand page; search is not used —")
-                print(" robots.txt disallows it. A page lists 500 products at most.)")
-                targets = get_list_input("Brand page URL(s) / path(s):")
+                targets = get_list_input(
+                    "หน้าแบรนด์ของ Namshi",
+                    "วางลิงก์หน้าแบรนด์ หรือพิมพ์พาธหลัง /uae-en/ เช่น  skin1004 , men-beauty/clinique\n"
+                    "คัดลอกจากตัวกรองแบรนด์ / หน้าแบรนด์ของเว็บ — ไม่ใช้การค้นหาเพราะ robots.txt ไม่อนุญาต · "
+                    "หน้าหนึ่งมีสินค้าไม่เกิน 500 ชิ้น")
                 if not targets:
-                    print("❌ No brand pages provided. Skipping.")
+                    ui.fail("ยังไม่ได้ใส่หน้าแบรนด์ — ข้ามงานนี้")
                     continue
-                limit = _ask_int("Max products per page (0 = all, up to 500)", 0, 0, 500)
+                limit = _ask_int("จำนวนสินค้าสูงสุดต่อหน้า", 0, 0, 500, "0 = ทั้งหมด (สูงสุด 500)", zero="ทั้งหมด")
                 if not context_label:
                     context_label = _label_from_targets(targets)
                 resume = _ask_resume(namshi, "Namshi", "listing")
@@ -1691,14 +2003,14 @@ async def run_manual_pipeline() -> None:
                     targets, max_products_per_target=limit or None, resume=resume)
                 df_shop = collected_df
             elif platform == "trendyol":
-                print("\nTrendyol: brand pages inside a category — open the brand in Trendyol's category page")
-                print("and paste its URL or slug, e.g.  lumenascent-kadin-parfum-x-b175307-g1-c86")
-                print("(…-x-b<brand id>-c<category id>). Search is not used — robots.txt disallows it.")
-                targets = get_list_input("Brand-category slug(s) / URL(s):")
+                targets = get_list_input(
+                    "หน้าแบรนด์ในหมวดของ Trendyol",
+                    "เปิดแบรนด์จากหน้าหมวดของ Trendyol แล้ววางลิงก์หรือ slug เช่น  lumenascent-kadin-parfum-x-b175307-g1-c86\n"
+                    "(รูป …-x-b<รหัสแบรนด์>-c<รหัสหมวด>) · ไม่ใช้การค้นหาเพราะ robots.txt ไม่อนุญาต")
                 if not targets:
-                    print("❌ No brand pages provided. Skipping.")
+                    ui.fail("ยังไม่ได้ใส่หน้าแบรนด์ — ข้ามงานนี้")
                     continue
-                limit = _ask_int("Max products per page target (0 = until the listing ends)", 0, 0, 100000)
+                limit = _ask_int("จำนวนสินค้าสูงสุดต่อหน้า", 0, 0, 100000, "0 = จนจบรายการ", zero="จนจบรายการ")
                 if not context_label:
                     context_label = _label_from_targets(targets)
                 resume = _ask_resume(trendyol, "Trendyol", "listing")
@@ -1706,14 +2018,15 @@ async def run_manual_pipeline() -> None:
                     targets, max_products_per_target=limit or None, resume=resume)
                 df_shop = collected_df
             elif platform == "noon":
-                print("\nNoon: brand codes (cerave, skin1004, la_roche_posay) or brand page URLs. For one")
-                print("department only use category-path/brand, e.g. beauty/skin-care-16813/cerave")
-                print("(search is not used — robots.txt disallows it).")
-                targets = get_list_input("Brand(s) / brand URL(s):")
+                targets = get_list_input(
+                    "แบรนด์ของ Noon",
+                    "รหัสแบรนด์ (cerave, skin1004, la_roche_posay) หรือลิงก์หน้าแบรนด์ คั่นด้วยคอมมา\n"
+                    "เฉพาะแผนกเดียวให้ใช้พาธหมวด/แบรนด์ เช่น beauty/skin-care-16813/cerave · "
+                    "ไม่ใช้การค้นหาเพราะ robots.txt ไม่อนุญาต")
                 if not targets:
-                    print("❌ No brands provided. Skipping.")
+                    ui.fail("ยังไม่ได้ใส่แบรนด์ — ข้ามงานนี้")
                     continue
-                limit = _ask_int("Max products per brand (0 = all, up to 2,500)", 0, 0, 2500)
+                limit = _ask_int("จำนวนสินค้าสูงสุดต่อแบรนด์", 0, 0, 2500, "0 = ทั้งหมด (สูงสุด 2,500)", zero="ทั้งหมด")
                 if not context_label:
                     context_label = _label_from_targets(targets)
                 resume = _ask_resume(noon, "Noon", "listing")
@@ -1721,9 +2034,9 @@ async def run_manual_pipeline() -> None:
                     targets, max_products_per_target=limit or None, resume=resume)
                 df_shop = collected_df
             else:
-                shop_urls = get_list_input("Enter shop URL(s):")
+                shop_urls = get_list_input("ลิงก์ร้านค้า", "วางหลายลิงก์ได้ คั่นด้วยคอมมา")
                 if not shop_urls:
-                    print("❌ No shop URLs provided. Skipping.")
+                    ui.fail("ยังไม่ได้ใส่ลิงก์ร้าน — ข้ามงานนี้")
                     continue
                 if not context_label:
                     context_label = _label_from_urls(shop_urls)
@@ -1735,36 +2048,37 @@ async def run_manual_pipeline() -> None:
 
         # ── Action 6 : Category Products (Amazon UK) ──────────────────────────
         elif action == 6 and platform == "amazon_uk":
-            print("\nAmazon UK: paste a category URL from amazon.co.uk — a /b?node=… page, a search URL")
-            print("with rh=n:…, or a Best Sellers page — or just the node number.")
-            print("This collects the TOP of the category and each sub-category, not every product.")
-            start = safe_input("Category URL / node: ").strip().strip('"')
+            start = ui.ask_text(
+                "หมวดของ Amazon UK",
+                "วางลิงก์หมวดจาก amazon.co.uk (หน้า /b?node=… ลิงก์ค้นหาที่มี rh=n:… หรือหน้า Best Sellers) "
+                "หรือใส่แค่เลข node\nได้สินค้าอันดับต้นของหมวดและแต่ละหมวดย่อย ไม่ใช่ทุกชิ้น",
+                strip_quotes=True)
             if not start:
-                print("❌ No category given. Skipping.")
+                ui.fail("ยังไม่ได้ใส่หมวด — ข้ามงานนี้")
                 continue
-            depth = _ask_int("Sub-category levels to follow", amazon_uk.CATEGORY_MAX_DEPTH, 0, 6)
-            print("\nEvery-product mode pages through each lowest sub-category to the end and splits big")
-            print("ones by price (£0–3, £3–5, …) so Amazon's ~7-page limit doesn't cut them off.")
-            print("Far more pages: plan on many runs. Items with no price (unavailable) are still missed.")
-            every = safe_input("Collect EVERY product? (y/n) [default: n]: ", default="n").strip().lower() in ("y", "yes")
+            depth = _ask_int("เปิดหมวดย่อยลึกกี่ชั้น", amazon_uk.CATEGORY_MAX_DEPTH, 0, 6)
+            every = ui.ask_yes_no(
+                "เก็บทุกชิ้นในหมวดเลยไหม?", default=False,
+                hint="ทุกชิ้น = เปิดทีละหน้าในหมวดย่อยล่างสุดจนจบ และแบ่งหมวดใหญ่ตามช่วงราคา (£0–3, £3–5, …) "
+                     "ไม่ให้ติดเพดาน ~7 หน้าของ Amazon\nใช้หน้าเยอะมาก ควรเผื่อหลายรอบ · สินค้าที่ไม่มีราคา (หมด) ยังหลุดอยู่",
+                yes="เก็บทุกชิ้น", no="เฉพาะอันดับต้น")
             pages = amazon_uk.CATEGORY_PAGES_PER_NODE
             if not every:
-                pages = _ask_int("Search pages per lowest sub-category (~48 items each)",
-                                 amazon_uk.CATEGORY_PAGES_PER_NODE, 1, amazon_uk.MAX_PAGES_HARD)
-            bs_pages = _ask_int("Best Sellers pages per category (50 each, 0 = skip)",
-                                amazon_uk.CATEGORY_BESTSELLER_PAGES, 0, 2)
-            budget = _ask_int("Page loads this run (0 = no limit — long runs get blocked)",
-                              amazon_uk.CATEGORY_PAGES_PER_RUN, 0, 100000)
+                pages = _ask_int("จำนวนหน้าค้นหาต่อหมวดย่อยล่างสุด",
+                                 amazon_uk.CATEGORY_PAGES_PER_NODE, 1, amazon_uk.MAX_PAGES_HARD, "1 หน้า ≈ 48 ชิ้น")
+            bs_pages = _ask_int("จำนวนหน้า Best Sellers ต่อหมวด",
+                                amazon_uk.CATEGORY_BESTSELLER_PAGES, 0, 2, "หน้าละ 50 ชิ้น · 0 = ข้าม", zero="ข้าม")
+            budget = _ask_int("จำนวนครั้งที่โหลดหน้าในรอบนี้",
+                              amazon_uk.CATEGORY_PAGES_PER_RUN, 0, 100000,
+                              "0 = ไม่จำกัด — รอบยาว ๆ มักถูกบล็อก", zero="ไม่จำกัด")
 
             resume = False
             saved = amazon_uk.category_checkpoint_summary()
             if saved:
-                print(f"\n💾 Checkpoint from {saved['last_collected']}: '{saved['root_name']}' (node "
-                      f"{saved['root_node']}) — {saved['visited']}/{saved['categories']} categories opened, "
-                      f"{saved['products']:,} products")
-                answer = safe_input("Continue from it if it is the same category? (y/n) [default: y]: ",
-                                    default="y").strip().lower()
-                resume = answer in ("", "y", "yes")
+                resume = _ask_continue(
+                    f"เมื่อ {saved['last_collected']} · '{saved['root_name']}' (node {saved['root_node']}) · "
+                    f"เปิดแล้ว {saved['visited']}/{saved['categories']} หมวด · {saved['products']:,} สินค้า "
+                    "— ใช้ต่อได้ถ้าเป็นหมวดเดียวกัน", "หมวดย่อย")
 
             collected_df = await amazon_uk.run_category_crawl(
                 start, max_depth=depth, pages_per_node=pages, bestseller_pages=bs_pages,
@@ -1776,12 +2090,15 @@ async def run_manual_pipeline() -> None:
 
         # ── Action 6 : Category Products (MULTY Beauty) ───────────────────────
         elif action == 6 and platform == "multybeauty":
-            print("\nMULTY Beauty categories (category: sub-categories):")
+            print()
+            ui.section("หมวดของ MULTY Beauty", "หมวด: หมวดย่อย")
             print(await multybeauty.category_menu_text())
-            print("\nEnter = ALL (every sub-category), or e.g.  เมคอัพ  (a whole category),")
-            print("เมคอัพ/ปาก  (one sub-category), เมคอัพ/*  (each sub-category of it), or category URLs.")
-            categories = get_list_input("Categories [Enter = ALL]:") or ["ALL"]
-            limit = _ask_int("Max products per (sub-)category (0 = all)", 0, 0, 100000)
+            categories = get_list_input(
+                "หมวดที่จะเก็บ",
+                "Enter = ALL (ทุกหมวดย่อย) · หรือเช่น เมคอัพ (ทั้งหมวด) , เมคอัพ/ปาก (หมวดย่อยเดียว) , "
+                "เมคอัพ/* (ทุกหมวดย่อยของหมวดนั้น) หรือลิงก์หมวด",
+                default=["ALL"])
+            limit = _ask_int("จำนวนสินค้าสูงสุดต่อหมวด", 0, 0, 100000, "0 = ทั้งหมด", zero="ทั้งหมด")
             resume = _ask_resume(multybeauty, "MULTY Beauty", "listing")
             collected_df = await multybeauty.run_category_products(
                 categories, max_products_per_target=limit or None, resume=resume,
@@ -1792,14 +2109,17 @@ async def run_manual_pipeline() -> None:
 
         # ── Action 6 : Feed posts (Lemon8) ────────────────────────────────────
         elif action == 6 and platform == "lemon8":
-            print("\nLemon8 feed tabs (slug  Thai name):")
+            print()
+            ui.section("แท็บฟีดของ Lemon8", "slug  ชื่อไทย")
             print(lemon8.feed_menu_text())
-            print("\nEnter = บิวตี้ (beauty), or slugs / Thai names / feed URLs, or ALL (every tab except")
-            print("สำหรับคุณ). Note: สกินแคร์ is nearly empty on the web — skincare posts are inside บิวตี้.")
-            feeds = get_list_input("Feeds [Enter = beauty]:") or list(lemon8.DEFAULT_FEEDS)
-            print("\nThe feed is an endless recommended stream (different posts every time), so set how")
-            print("many posts to collect per feed — ~2 s per 10 posts (500 ≈ 2 min).")
-            limit = _ask_int("Posts per feed", lemon8.DEFAULT_MAX_POSTS_PER_FEED, 1, 100000)
+            feeds = get_list_input(
+                "ฟีดที่จะเก็บ",
+                "Enter = บิวตี้ · หรือ slug / ชื่อไทย / ลิงก์ฟีด · ALL = ทุกแท็บยกเว้น สำหรับคุณ\n"
+                "หมายเหตุ: แท็บ สกินแคร์ บนเว็บแทบไม่มีโพสต์ — โพสต์สกินแคร์อยู่ในบิวตี้",
+                default=list(lemon8.DEFAULT_FEEDS))
+            limit = _ask_int("จำนวนโพสต์ต่อฟีด", lemon8.DEFAULT_MAX_POSTS_PER_FEED, 1, 100000,
+                             "ฟีดเป็นสตรีมแนะนำไม่จบ (ทุกครั้งได้โพสต์ไม่เหมือนกัน) จึงต้องกำหนดจำนวน\n"
+                             "~2 วินาทีต่อ 10 โพสต์ (500 โพสต์ ≈ 2 นาที)")
             resume = _ask_lemon8_resume("feed")
             collected_df = await lemon8.run_feed_posts(feeds, max_posts_per_feed=limit, resume=resume)
             df_shop = collected_df
@@ -1808,26 +2128,27 @@ async def run_manual_pipeline() -> None:
 
         # ── Action 6 : Category Products (Namshi) ─────────────────────────────
         elif action == 6 and platform == "namshi":
-            print("\nNamshi categories: the code after /uae-en/ in the address bar, e.g.")
-            print("  women-beauty-skincare , women-beauty-makeup , men-beauty — or the full URL.")
-            print("Each listing reads its first 9 pages (500 products), so each category's sub-categories are")
-            print("opened too (2 levels, 40 pages at most per category) and every product keeps its deepest category.")
-            print("Type ALL for the WHOLE storefront (every department; many hours, resumable).")
-            categories = get_list_input("Category code(s) / URL(s) / ALL:")
+            categories = get_list_input(
+                "หมวดของ Namshi",
+                "รหัสหมวดที่อยู่หลัง /uae-en/ ในแถบที่อยู่ เช่น  women-beauty-skincare , women-beauty-makeup , men-beauty — หรือลิงก์เต็ม\n"
+                "แต่ละรายการอ่านได้ 9 หน้าแรก (500 ชิ้น) จึงเปิดหมวดย่อยด้วย (2 ชั้น ไม่เกิน 40 หน้าต่อหมวด) "
+                "และสินค้าแต่ละชิ้นเก็บหมวดที่ลึกที่สุดของมัน\n"
+                "พิมพ์ ALL = ทั้งหน้าร้าน (ทุกแผนก ใช้เวลาหลายชั่วโมง ทำต่อได้)")
             if not categories:
-                print("❌ No categories provided. Skipping.")
+                ui.fail("ยังไม่ได้ใส่หมวด — ข้ามงานนี้")
                 continue
             if _is_all_brands_request(categories):
                 collected_df = await _run_namshi_whole_site()
                 if collected_df is None or collected_df.empty:
-                    print("❌ No Namshi products collected. Skipping.")
+                    ui.fail("ไม่ได้สินค้าจาก Namshi เลย — ข้ามงานนี้")
                     continue
                 if not context_label:
                     context_label = "whole_site"
                 df_shop = collected_df
             else:
-                expand = safe_input("Follow sub-categories? (y/n) [default: y]: ", default="y").strip().lower() in ("", "y", "yes")
-                limit = _ask_int("Max products per category (0 = all)", 0, 0, 100000)
+                expand = ui.ask_yes_no("เปิดหมวดย่อยต่อไหม?", default=True,
+                                       yes="เปิดหมวดย่อยด้วย", no="เฉพาะหมวดที่ระบุ")
+                limit = _ask_int("จำนวนสินค้าสูงสุดต่อหมวด", 0, 0, 100000, "0 = ทั้งหมด", zero="ทั้งหมด")
                 if not context_label:
                     context_label = _label_from_targets(categories)
                 resume = _ask_resume(namshi, "Namshi", "listing")
@@ -1837,24 +2158,26 @@ async def run_manual_pipeline() -> None:
 
         # ── Action 6 : Category Products (Trendyol) ───────────────────────────
         elif action == 6 and platform == "trendyol":
-            print(f"\nTrendyol categories — presets: {', '.join(trendyol.CATEGORY_PRESETS)}  (kozmetik = all beauty,")
-            print("cilt-bakimi = skincare), or a slug / URL like cilt-bakimi-x-c85 copied from the site.")
-            print("Listings run 36 products per page in the site's default order (the 'rank' column keeps it);")
-            print("'kozmetik' alone counts ~376,000 items (the page says 100.000+), but the site only lets a category be read to page 138 (~5,000),")
-            print("so set a limit if you want fewer (~4 s per page).")
-            print("Type BEAUTY (beauty / personal-care categories) or ALL (every category) to SWEEP many categories at once.")
-            categories = get_list_input("Category preset(s) / slug(s) / URL(s) / BEAUTY / ALL [Enter = cilt-bakimi]:") or ["cilt-bakimi"]
+            categories = get_list_input(
+                "หมวดของ Trendyol",
+                f"ชุดสำเร็จรูป: {', '.join(trendyol.CATEGORY_PRESETS)} (kozmetik = ความงามทั้งหมด, cilt-bakimi = สกินแคร์) "
+                "หรือ slug / ลิงก์ เช่น cilt-bakimi-x-c85 ที่คัดลอกจากเว็บ\n"
+                "หน้าละ 36 ชิ้นตามลำดับปกติของเว็บ (คอลัมน์ rank เก็บลำดับไว้) · 'kozmetik' อย่างเดียวนับได้ราว 376,000 ชิ้น "
+                "(หน้าเว็บบอก 100.000+) แต่เว็บให้อ่านได้ถึงหน้า 138 (~5,000 ชิ้น) จึงควรตั้งจำนวนสูงสุดถ้าอยากได้น้อยกว่า "
+                "(~4 วินาทีต่อหน้า)\n"
+                "พิมพ์ BEAUTY (หมวดความงาม/ของใช้ส่วนตัว) หรือ ALL (ทุกหมวด) เพื่อกวาดหลายหมวดพร้อมกัน",
+                default=["cilt-bakimi"])
             sweep = [c for c in categories if c.strip().upper() in ("BEAUTY", "ALL", "*")]
             if sweep:
                 collected_df = await _run_trendyol_sweep(["ALL"] if any(c.strip().upper() in ("ALL", "*") for c in sweep) else ["BEAUTY"])
                 if collected_df is None or collected_df.empty:
-                    print("❌ No Trendyol products collected. Skipping.")
+                    ui.fail("ไม่ได้สินค้าจาก Trendyol เลย — ข้ามงานนี้")
                     continue
                 if not context_label:
                     context_label = "sweep"
                 df_shop = collected_df
             else:
-                limit = _ask_int("Max products per category (0 = until the listing ends)", 360, 0, 1000000)
+                limit = _ask_int("จำนวนสินค้าสูงสุดต่อหมวด", 360, 0, 1000000, "0 = จนจบรายการ", zero="จนจบรายการ")
                 if not context_label:
                     context_label = _label_from_targets(categories)
                 resume = _ask_resume(trendyol, "Trendyol", "listing")
@@ -1864,12 +2187,14 @@ async def run_manual_pipeline() -> None:
 
         # ── Action 6 : Category Products (Noon) ───────────────────────────────
         elif action == 6 and platform == "noon":
-            print(f"\nNoon categories — presets: {', '.join(noon.CATEGORY_PRESETS)}  (beauty = the whole")
-            print("department), or the path after /uae-en/ (beauty/skin-care-16813/moisturizers) or a URL.")
-            print("One listing shows 2,500 products at most, so sub-categories of bigger ones are read too —")
-            print("set a limit unless you want a long run (~5 s per 50 products). No sales figures here.")
-            categories = get_list_input("Category preset(s) / path(s) / URL(s) [Enter = skincare]:") or ["skincare"]
-            limit = _ask_int("Max products per category (0 = all)", 500, 0, 1000000)
+            categories = get_list_input(
+                "หมวดของ Noon",
+                f"ชุดสำเร็จรูป: {', '.join(noon.CATEGORY_PRESETS)} (beauty = ทั้งแผนก) หรือพาธหลัง /uae-en/ "
+                "(beauty/skin-care-16813/moisturizers) หรือลิงก์\n"
+                "หนึ่งรายการแสดงได้ไม่เกิน 2,500 ชิ้น จึงอ่านหมวดย่อยของหมวดใหญ่ด้วย — ควรตั้งจำนวนสูงสุดถ้าไม่อยากให้นาน "
+                "(~5 วินาทีต่อ 50 ชิ้น) · ข้อมูลนี้ไม่มียอดขาย",
+                default=["skincare"])
+            limit = _ask_int("จำนวนสินค้าสูงสุดต่อหมวด", 500, 0, 1000000, "0 = ทั้งหมด", zero="ทั้งหมด")
             if not context_label:
                 context_label = _label_from_targets(categories)
             resume = _ask_resume(noon, "Noon", "listing")
@@ -1879,25 +2204,20 @@ async def run_manual_pipeline() -> None:
 
         # ── Action 6 : Category Products (Pinduoduo) ──────────────────────────
         elif action == 6:
-            print("\nPress Enter to pick from Pinduoduo's current category list, or type")
-            print("Chinese names (美妆 = every sub-category, 美妆/面膜 = one) or paste URLs.")
-            categories = get_list_input("Category name(s) / URL(s) [Enter = pick from list]:")
+            categories = get_list_input(
+                "หมวดของ Pinduoduo",
+                "Enter = เลือกจากรายการหมวดปัจจุบันของเว็บ\n"
+                "หรือพิมพ์ชื่อจีน (美妆 = ทุกหมวดย่อย, 美妆/面膜 = หมวดย่อยเดียว) หรือวางลิงก์ · คั่นด้วยคอมมา")
             default_limit = pinduoduo.DEFAULT_MAX_PRODUCTS_PER_CATEGORY
-            limit_str = safe_input(
-                f"Max products per sub-category [default: {default_limit}, "
-                "0 = no limit — large runs get rate-limited]: "
-            ).strip()
-            limit = (int(limit_str) or None) if limit_str.isdigit() else default_limit
+            limit = _ask_int("จำนวนสินค้าสูงสุดต่อหมวดย่อย", default_limit, 0, 1000000,
+                             "0 = ไม่จำกัด (เยอะมักถูกจำกัดความเร็ว)", zero="ไม่จำกัด") or None
 
             resume = False
             saved = pinduoduo.category_checkpoint_summary()
             if saved:
-                print(f"\n💾 Checkpoint from {saved['last_collected']}: {saved['rows']:,} rows in "
-                      f"{', '.join(saved['categories'])}")
-                answer = safe_input(
-                    "Continue from it and skip those categories? (y/n) [default: y]: ", default="y"
-                ).strip().lower()
-                resume = answer in ("", "y", "yes")
+                resume = _ask_continue(
+                    f"เมื่อ {saved['last_collected']} · {saved['rows']:,} แถว ใน {', '.join(saved['categories'])}",
+                    "หมวด")
 
             collected_df = await pinduoduo.run_category_products(
                 categories,
@@ -1912,18 +2232,18 @@ async def run_manual_pipeline() -> None:
         # ── Action 7 : TikTok Top Ads ─────────────────────────────────────────
         elif action == 7:
             default_country = tiktok_topads.DEFAULT_COUNTRY
-            country = safe_input(f"Country code [default: {default_country}]: ",
-                                 default=default_country).strip().upper() or default_country
+            country = ui.ask_text("รหัสประเทศ", "เช่น TH, US, JP", default=default_country).strip().upper() or default_country
             periods = _ask_periods(tiktok_topads.PERIODS)
             orders = list(tiktok_topads.SORT_OPTIONS)
-            print("\nSort order (sets the rank column):")
-            for i, key in enumerate(orders, 1):
-                print(f"  [{i}] {tiktok_topads.SORT_OPTIONS[key]}")
-            order_by = orders[_ask_int("Choose", 1, 1, len(orders)) - 1]
-            print("\nIndustries: Enter = all industries in one list, or English names / ids from the")
-            print("site's filter, comma separated, e.g.  Beauty & Personal Care , Haircare")
-            industries = [s.strip() for s in safe_input("Industries: ").split(",") if s.strip()]
-            max_items = _ask_int("Max ads per list (0 = all)", 0, 0, 100000)
+            order_by = orders[int(ui.ask_choice(
+                "เรียงอันดับตาม",
+                [(str(i), tiktok_topads.SORT_OPTIONS[key], "") for i, key in enumerate(orders, 1)],
+                default="1", hint="ใช้กำหนดคอลัมน์ rank")) - 1]
+            industries = get_list_input(
+                "อุตสาหกรรม",
+                "Enter = ทุกอุตสาหกรรมในลิสต์เดียว · หรือชื่อภาษาอังกฤษ / id จากตัวกรองของเว็บ คั่นด้วยคอมมา\n"
+                "เช่น  Beauty & Personal Care , Haircare")
+            max_items = _ask_int("จำนวนโฆษณาสูงสุดต่อลิสต์", 0, 0, 100000, "0 = ทั้งหมด", zero="ทั้งหมด")
 
             collected_df = await tiktok_topads.run_top_ads(
                 country=country, periods=periods, industries=industries, order_by=order_by,
@@ -1936,13 +2256,13 @@ async def run_manual_pipeline() -> None:
         # ── Action 8 : TikTok trending hashtags ───────────────────────────────
         elif action == 8:
             default_country = tiktok_hashtags.DEFAULT_COUNTRY
-            country = safe_input(f"Country code [default: {default_country}]: ",
-                                 default=default_country).strip().upper() or default_country
+            country = ui.ask_text("รหัสประเทศ", "เช่น TH, US, JP", default=default_country).strip().upper() or default_country
             periods = _ask_periods(tiktok_hashtags.PERIODS)
-            print("\nIndustries: Enter = all industries, or names / ids, comma separated:")
-            print("  " + ", ".join(tiktok_hashtags.INDUSTRIES.values()))
-            industries = [s.strip() for s in safe_input("Industries: ").split(",") if s.strip()]
-            max_items = _ask_int("Max hashtags per list (0 = all 100)", 0, 0, 100)
+            industries = get_list_input(
+                "อุตสาหกรรม",
+                "Enter = ทุกอุตสาหกรรม · หรือชื่อ / id คั่นด้วยคอมมา\n"
+                "มี: " + ", ".join(tiktok_hashtags.INDUSTRIES.values()))
+            max_items = _ask_int("จำนวนแฮชแท็กสูงสุดต่อลิสต์", 0, 0, 100, "0 = ทั้ง 100", zero="ทั้ง 100")
 
             collected_df = await tiktok_hashtags.run_trending_hashtags(
                 country=country, periods=periods, industries=industries,
@@ -1955,28 +2275,29 @@ async def run_manual_pipeline() -> None:
         # ── Action 9 : TikTok trending videos ─────────────────────────────────
         elif action == 9:
             countries = tiktok_videos.COUNTRIES
-            country = safe_input(
-                f"Country code — {', '.join(countries)} [default: {tiktok_videos.DEFAULT_COUNTRY}]: ",
-                default=tiktok_videos.DEFAULT_COUNTRY,
-            ).strip().upper() or tiktok_videos.DEFAULT_COUNTRY
+            country = ui.ask_text(
+                "รหัสประเทศ", f"หน้าวิดีโอรองรับ: {', '.join(countries)}",
+                default=tiktok_videos.DEFAULT_COUNTRY).strip().upper() or tiktok_videos.DEFAULT_COUNTRY
             if country not in countries:
-                print(f"❌ The video page only covers {', '.join(countries)}. Skipping.")
+                ui.fail(f"หน้าวิดีโอรองรับเฉพาะ {', '.join(countries)} — ข้ามงานนี้")
                 continue
             periods = _ask_periods(tiktok_videos.PERIODS)
             sort_keys = list(tiktok_videos.SORTS)
-            print("\nSort order (sets the rank column):")
-            for i, key in enumerate(sort_keys, 1):
-                print(f"  [{i}] {tiktok_videos.SORTS[key][1]}")
-            raw = safe_input("Choose, comma separated, or ALL [default: 1]: ", default="1").strip()
+            raw = ui.ask_text(
+                "เรียงอันดับตาม",
+                "เลือกได้หลายแบบ คั่นด้วยคอมมา หรือ ALL = ทุกแบบ · ใช้กำหนดคอลัมน์ rank\n"
+                + "\n".join(f"{i} = {tiktok_videos.SORTS[key][1]}" for i, key in enumerate(sort_keys, 1)),
+                default="1").strip()
             if raw.upper() == "ALL":
                 sorts = sort_keys
             else:
                 picks = [int(p) for p in re.findall(r"\d+", raw) if 1 <= int(p) <= len(sort_keys)]
                 sorts = list(dict.fromkeys(sort_keys[p - 1] for p in picks)) or [sort_keys[0]]
-            print("\nContent categories: Enter = all, or names / ids, comma separated:")
-            print("  " + ", ".join(tiktok_videos.CATEGORIES.values()))
-            categories = [s.strip() for s in safe_input("Categories: ").split(",") if s.strip()]
-            max_items = _ask_int("Max videos per list (0 = all 100)", 0, 0, 100)
+            categories = get_list_input(
+                "หมวดเนื้อหา",
+                "Enter = ทุกหมวด · หรือชื่อ / id คั่นด้วยคอมมา\n"
+                "มี: " + ", ".join(tiktok_videos.CATEGORIES.values()))
+            max_items = _ask_int("จำนวนวิดีโอสูงสุดต่อลิสต์", 0, 0, 100, "0 = ทั้ง 100", zero="ทั้ง 100")
 
             collected_df = await tiktok_videos.run_trending_videos(
                 country=country, periods=periods, sorts=sorts, categories=categories,
@@ -1990,18 +2311,18 @@ async def run_manual_pipeline() -> None:
         elif action == 3 and platform == "lemon8":
             source_df = collected_df
             if source_df is not None and not source_df.empty and "post_id" in source_df.columns:
-                print(f"🔗 Using the {source_df['post_id'].nunique():,} post(s) from the previous step …")
+                _fed("โพสต์", source_df["post_id"].nunique())
             else:
                 source_df = _get_lemon8_posts_input()
                 if source_df is None or source_df.empty:
-                    print("❌ No Lemon8 posts provided. Skipping.")
+                    ui.fail("ยังไม่ได้ใส่โพสต์ Lemon8 — ข้ามงานนี้")
                     continue
                 collected_df = source_df
                 if not context_label:
                     context_label = "posts"
-            df_for_detail = _ask_lemon8_post_count(source_df, "Post details", 2, 300)
+            df_for_detail = _ask_lemon8_post_count(source_df, "รายละเอียดโพสต์", 2, 300)
             if df_for_detail.empty:
-                print("ℹ️  0 posts picked — skipping details.")
+                ui.info("ไม่ได้เลือกโพสต์ — ข้ามการดึงรายละเอียด")
                 continue
             resume = _ask_lemon8_resume("detail")
             df_detail = await lemon8.run_post_detail(df_posts=df_for_detail, resume=resume)
@@ -2012,25 +2333,24 @@ async def run_manual_pipeline() -> None:
             source_df = next((d for d in (df_detail, collected_df)
                               if d is not None and not d.empty and "post_id" in d.columns), None)
             if source_df is not None:
-                print(f"🔗 Using the {source_df['post_id'].nunique():,} post(s) from the previous step …")
+                _fed("โพสต์", source_df["post_id"].nunique())
             else:
                 source_df = _get_lemon8_posts_input()
                 if source_df is None or source_df.empty:
-                    print("❌ No Lemon8 posts provided. Skipping.")
+                    ui.fail("ยังไม่ได้ใส่โพสต์ Lemon8 — ข้ามงานนี้")
                     continue
                 collected_df = source_df
                 if not context_label:
                     context_label = "posts"
-            print("\nLemon8 gives 2 comments per call (~1.5 s), plus one call per comment that has replies.")
-            df_for_comments = _ask_lemon8_post_count(source_df, "Comments", 20, 50,
+            ui.info("Lemon8 ให้คอมเมนต์ครั้งละ 2 อัน (~1.5 วินาที) บวก 1 ครั้งต่อคอมเมนต์ที่มีตอบกลับ")
+            df_for_comments = _ask_lemon8_post_count(source_df, "คอมเมนต์", 20, 50,
                                                      sort_cols=("comments", "likes"))
             if df_for_comments.empty:
-                print("ℹ️  0 posts picked — skipping comments.")
+                ui.info("ไม่ได้เลือกโพสต์ — ข้ามการดึงคอมเมนต์")
                 continue
-            cap = _ask_int("Max comment + reply rows per post (0 = all)",
-                           lemon8.DEFAULT_MAX_COMMENTS_PER_POST, 0, 100000)
-            replies = safe_input("Include replies to comments? (y/n) [default: y]: ",
-                                 default="y").strip().lower() not in ("n", "no")
+            cap = _ask_int("จำนวนแถวคอมเมนต์ + ตอบกลับสูงสุดต่อโพสต์",
+                           lemon8.DEFAULT_MAX_COMMENTS_PER_POST, 0, 100000, "0 = ทั้งหมด", zero="ทั้งหมด")
+            replies = ui.ask_yes_no("เก็บคำตอบกลับของคอมเมนต์ด้วยไหม?", default=True, yes="เก็บ", no="ไม่เก็บ")
             resume = _ask_lemon8_resume("comment")
             df_review = await lemon8.run_post_comments(
                 df_posts=df_for_comments, max_comments_per_post=cap or None,
@@ -2046,9 +2366,10 @@ async def run_manual_pipeline() -> None:
                 and "product_url" in collected_df.columns
             ):
                 product_urls = collected_df["product_url"].dropna().unique().tolist()
-                print(f"🔗 Auto-feeding {len(product_urls)} URL(s) from previous step …")
+                _fed("ลิงก์สินค้า", len(product_urls))
             else:
-                prompt = "Enter product URL(s):" if action == 3 else "Enter product URL(s) for reviews:"
+                prompt = ("ลิงก์สินค้าสำหรับดึงรายละเอียด — จะใส่ยังไง?" if action == 3
+                          else "ลิงก์สินค้าสำหรับดึงรีวิว — จะใส่ยังไง?")
                 product_urls, df_loaded = get_product_urls_or_file(prompt)
                 if df_loaded is not None:
                     collected_df = df_loaded
@@ -2056,7 +2377,7 @@ async def run_manual_pipeline() -> None:
                     context_label = _label_from_urls(product_urls)
 
             if not product_urls:
-                print("❌ No product URLs provided. Skipping.")
+                ui.fail("ยังไม่ได้ใส่ลิงก์สินค้า — ข้ามงานนี้")
                 continue
 
             if action == 3:
@@ -2083,17 +2404,14 @@ async def run_manual_pipeline() -> None:
                     coverage = taobao.DEFAULT_SALES_COVERAGE
                     if collected_df is not None and not collected_df.empty and "sold_count" in collected_df.columns:
                         default_pct = int(taobao.DEFAULT_SALES_COVERAGE * 100)
-                        pct_str = safe_input(
-                            "Open product pages for the best sellers making up what % of sales? "
-                            f"[default: {default_pct}, 100 = every item]: "
-                        ).strip()
-                        pct = int(pct_str) if pct_str.isdigit() and 0 < int(pct_str) <= 100 else default_pct
+                        pct = _ask_int("เปิดหน้าสินค้าของรุ่นขายดีที่รวมกันเป็นกี่ % ของยอดขาย", default_pct, 1, 100,
+                                       "100 = ทุกรายการ")
                         coverage = None if pct >= 100 else pct / 100
                         picked = len(taobao.select_best_sellers(collected_df, coverage))
                         limit = taobao.DAILY_DETAIL_LIMIT
-                        print(f"   → {picked:,} item(s)" + (
-                            f"; budget {limit} pages/day ({taobao.detail_quota_left()} left today) "
-                            f"→ about {-(-picked // limit)} day(s) in total" if limit else ""))
+                        ui.info(f"{picked:,} รายการ" + (
+                            f" · โควตา {limit} หน้า/วัน (วันนี้เหลือ {taobao.detail_quota_left()}) "
+                            f"→ ประมาณ {-(-picked // limit)} วันจนครบ" if limit else ""))
                     resume = _ask_resume(taobao, "Taobao", "detail")
                     df_detail = await taobao.run_product_detail(
                         product_urls=product_urls, df_product=collected_df,
@@ -2120,8 +2438,8 @@ async def run_manual_pipeline() -> None:
                     if (6 in selected_actions and collected_df is not None
                             and "best_rank" in collected_df.columns and len(product_urls) > 100):
                         # a category crawl finds thousands of products — product pages are the slow part
-                        n_open = _ask_int(f"{len(product_urls):,} products found. Open product pages for how "
-                                          "many (best ranked first)", 100, 1, len(product_urls))
+                        n_open = _ask_int("เปิดหน้าสินค้ากี่ชิ้น", 100, 1, len(product_urls),
+                                          f"พบ {len(product_urls):,} ชิ้น · เรียงอันดับดีสุดก่อน")
                         df_for_detail = collected_df.head(n_open)
                         product_urls = df_for_detail["product_url"].dropna().tolist()
                     resume = _ask_resume(amazon_uk, "Amazon UK", "detail")
@@ -2175,10 +2493,8 @@ async def run_manual_pipeline() -> None:
                     df_review = await pinduoduo.run_product_reviews(product_urls=product_urls, df_product=collected_df)
                 elif platform == "superdrug":
                     default_cap = superdrug.DEFAULT_MAX_REVIEWS_PER_PRODUCT
-                    cap_str = safe_input(
-                        f"Max reviews per product [default: {default_cap}, 0 = all]: "
-                    ).strip()
-                    cap = (int(cap_str) or None) if cap_str.isdigit() else default_cap
+                    cap = _ask_int("จำนวนรีวิวสูงสุดต่อสินค้า", default_cap, 0, 100000,
+                                   "0 = ทั้งหมด", zero="ทั้งหมด") or None
                     resume = _ask_resume(superdrug, "Superdrug", "review")
                     df_review = await superdrug.run_product_reviews(
                         product_urls=product_urls, df_product=collected_df,
@@ -2186,10 +2502,8 @@ async def run_manual_pipeline() -> None:
                     )
                 elif platform == "tesco":
                     default_cap = tesco.DEFAULT_MAX_REVIEWS_PER_PRODUCT
-                    cap_str = safe_input(
-                        f"Max reviews per product [default: {default_cap}, 0 = all — 10 per click, slow]: "
-                    ).strip()
-                    cap = (int(cap_str) or None) if cap_str.isdigit() else default_cap
+                    cap = _ask_int("จำนวนรีวิวสูงสุดต่อสินค้า", default_cap, 0, 100000,
+                                   "0 = ทั้งหมด (กดทีละ 10 · ช้า)", zero="ทั้งหมด") or None
                     resume = _ask_resume(tesco, "Tesco", "review")
                     df_review = await tesco.run_product_reviews(
                         product_urls=product_urls, df_product=collected_df,
@@ -2247,7 +2561,7 @@ async def run_manual_pipeline() -> None:
     ran_review = bool({4, 5} & set(selected_actions))
 
     if sum([ran_shop, ran_detail, ran_review]) >= 2:
-        print_header("📦 Building Combined Output File")
+        print_header("รวมข้อมูลเป็นไฟล์เดียว")
         _save_combined_excel(
             platform=platform,
             selected_actions=selected_actions,
@@ -2258,38 +2572,92 @@ async def run_manual_pipeline() -> None:
             key="post_id" if platform == "lemon8" else "product_url",
         )
 
-    print_header("✅ All Selected Tasks Complete!")
-
 
 # ════════════════════════════════════════════════════════════════════════════════
 # Entry-point menu
 # ════════════════════════════════════════════════════════════════════════════════
 
-async def main() -> None:
-    print_header("🤖 E-Commerce Scraper Agent")
-    print(
-        "\n  [A]  Auto-Pipeline  — load shop/brand URLs from memory file\n"
-        f"       ({MEMORY_FILE})\n\n"
-        "  [M]  Manual Mode   — select platform & actions interactively\n"
-    )
-    mode = safe_input("Choose mode (A / M) [default: A]: ", default="A").strip().upper() or "A"
+def _ask_mode() -> str:
+    """The home screen → "manual" or "auto"."""
+    count = _peek_memory(MEMORY_FILE)
+    default = "2" if count is not None else "1"
 
-    if mode == "A":
-        # Optionally override the memory file path
-        custom = safe_input(
-            f"Memory file path [press Enter for default:\n  {MEMORY_FILE}]: "
-        ).strip().strip('"').strip("'")
-        mem_path = Path(custom) if custom else MEMORY_FILE
-        await run_auto_pipeline(mem_path)
+    ui.banner("Scraper Agent", "เก็บข้อมูลสินค้า รีวิว และเทรนด์จากเว็บอีคอมเมิร์ซ")
+    print()
+    print(ui.INDENT + ui.paint("วันนี้อยากทำอะไร?", "bold"))
+    print()
+    ui.option("1", "เลือกเว็บและงานเอง", "ตอบคำถามทีละข้อ · เหมาะกับงานใหม่")
+    ui.option("2", "รันตามรายการที่เตรียมไว้", f"อ่านร้าน/แบรนด์จากไฟล์ {MEMORY_FILE.name}")
+    if count is not None:
+        print(" " * 7 + ui.paint("✓ พบไฟล์", "green") + ui.paint(f" · {count} เว็บมีรายการ", "dim"))
     else:
-        await run_manual_pipeline()
+        print(" " * 7 + ui.paint("✗ ยังไม่พบไฟล์ — ถ้าเลือกข้อนี้ จะกลับไปเลือกเอง", "red"))
+    ui.footer(f"เลข = เลือก · Enter = ข้อ {default} · q = ออก")
+
+    aliases = {"1": "manual", "m": "manual", "manual": "manual", "2": "auto", "a": "auto", "auto": "auto"}
+    while True:
+        raw = ui.read(ui.prompt(), default).strip().lower()
+        if raw in ("q", "quit", "exit"):
+            raise ui.Quit
+        if not raw:
+            raw = default
+        if raw in aliases:
+            return aliases[raw]
+        ui.fail("พิมพ์ 1 หรือ 2 (หรือ q เพื่อออก)")
 
 
-if __name__ == "__main__":
-    if sys.platform == "win32":
-        asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+def _ask_next() -> bool:
+    """After a run: back to the home screen (True) or leave (False)."""
+    files = _RUN.get("files") or []
+    options = [("1", "กลับเมนูหลัก", "")]
+    if files and hasattr(os, "startfile"):
+        options.append(("2", "เปิดโฟลเดอร์ไฟล์ผลลัพธ์", ""))
+    options.append(("q", "ออก", ""))
+    while True:
+        pick = ui.ask_choice("ต่อไปทำอะไรดี?", options, default="1")
+        if pick == "2":
+            ui.open_path(str(Path(files[0]).resolve().parent))
+            continue
+        return pick == "1"
+
+
+async def main() -> None:
+    ui.install_output_filter()          # ✓ ! ✗ for the scrapers' own lines, % and time-left on [i/n]
+    try:
+        while True:
+            try:
+                if _ask_mode() == "auto":
+                    custom = ui.ask_text("ไฟล์รายการที่จะใช้", f"Enter = ใช้ไฟล์เดิม\n{MEMORY_FILE}", strip_quotes=True)
+                    await run_auto_pipeline(Path(custom) if custom else MEMORY_FILE)
+                else:
+                    await run_manual_pipeline()
+            except ui.Back:
+                continue
+            except ui.Quit:
+                break
+            if ui.stdin_closed or not _ask_next():
+                break
+        print()
+        ui.info("ออกจากโปรแกรมแล้ว")
+    finally:
+        ui.remove_output_filter()
+
+
+def run_cli() -> None:
+    started = time.time()
+    previous = signal.signal(signal.SIGINT, _on_sigint)
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        print("\n\n🛑 Interrupted by user. Exiting gracefully.")
+        print()
+        ui.warn("ผู้ใช้กด Ctrl+C — ออกจากโปรแกรม")
+        saved = [os.path.relpath(p) for p in _new_checkpoint_files(started)]
+        if saved:
+            ui.note("จุดบันทึกของรอบนี้ (เลือกข้อเดิมอีกครั้งเพื่อทำต่อ ถ้าเว็บนั้นรองรับ):", *saved)
         sys.exit(0)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+if __name__ == "__main__":
+    run_cli()
